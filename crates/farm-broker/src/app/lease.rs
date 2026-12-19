@@ -282,7 +282,7 @@ fn endpoints(template: &Template, alloc: &AllocStub, node: Option<&NodeView>) ->
             let connect = spec
                 .hint
                 .as_ref()
-                .map(|hint| fill_hint(hint, &host, port.value, &address));
+                .map(|hint| fill_hint(hint, &host, port.value, &address, &alloc.id));
             Some(Endpoint {
                 name: spec.label.clone(),
                 host,
@@ -294,13 +294,17 @@ fn endpoints(template: &Template, alloc: &AllocStub, node: Option<&NodeView>) ->
         .collect()
 }
 
-/// Fills the `{host}`, `{port}` and `{address}` placeholders of a hint.
+/// Fills the `{host}`, `{port}`, `{address}` and `{alloc_id}` placeholders of a
+/// hint. The allocation id is a random UUID Nomad makes for each lease, which
+/// the task also sees (`NOMAD_ALLOC_ID`): templates use it as a per-lease
+/// password.
 #[expect(
     clippy::literal_string_with_formatting_args,
     reason = "template hint placeholders, not format arguments"
 )]
-fn fill_hint(hint: &str, host: &str, port: u16, address: &str) -> String {
+fn fill_hint(hint: &str, host: &str, port: u16, address: &str, alloc_id: &str) -> String {
     hint.replace("{address}", address)
+        .replace("{alloc_id}", alloc_id)
         .replace("{host}", host)
         .replace("{port}", &port.to_string())
 }
@@ -1057,6 +1061,20 @@ mod tests {
         case.nodes[0].public_host = Some("device-host.example.com".to_owned());
         let (view, _) = case.run();
         assert_eq!(view.endpoints[0].address, "device-host.example.com:25555");
+    }
+
+    #[test]
+    fn hints_carry_the_allocation_id() {
+        let mut case = Case::new();
+        case.template.endpoints[1].hint =
+            Some("ssh -p {port} farm@{host}, password {alloc_id}".to_owned());
+        case.allocs = vec![alloc("running")];
+        case.record = mark_ready(&LeaseRecord::default(), &case.job, "alloc-1", now());
+        let (view, _) = case.run();
+        assert_eq!(
+            view.endpoints[1].connect.as_deref(),
+            Some("ssh -p 25900 farm@192.0.2.10, password alloc-1")
+        );
     }
 
     #[test]
