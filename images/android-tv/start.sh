@@ -43,17 +43,18 @@ adb -a start-server
 window_args=(-no-window)
 if [ "${WEB_VNC:-true}" = true ]; then
     export DISPLAY=:0
-    Xvfb :0 -screen 0 1920x1080x24 -nolisten tcp &
+    # VNC only on the loopback interface: agents reach it through noVNC.
+    # The TV screen at 1:1 (-fixed-scale) plus the emulator's toolbar.
+    Xvnc :0 -geometry 1984x1080 -depth 24 -SecurityTypes None -localhost \
+        -rfbport 5900 -AlwaysShared -nolisten tcp &
     pids+=($!)
     for _ in $(seq 50); do
         [ -e /tmp/.X11-unix/X0 ] && break
         sleep 0.1
     done
-    x11vnc -display :0 -localhost -rfbport 5900 -nopw -forever -shared -quiet &
+    websockify --web /usr/share/novnc 6080 127.0.0.1:5900 &
     pids+=($!)
-    websockify --web /usr/share/novnc 6080 localhost:5900 &
-    pids+=($!)
-    window_args=()
+    window_args=(-fixed-scale)
 fi
 
 # shellcheck disable=SC2086 # extra arguments are split on purpose

@@ -44,7 +44,8 @@ RUN set -eu; \
 
 FROM debian:${DEBIAN_RELEASE}-slim
 # Libraries the emulator loads from the system (it bundles the rest), the
-# virtual screen with its VNC and noVNC servers.
+# screen: a TigerVNC X server (it serves VNC itself, without polling the
+# screen like x11vnc, which could not keep up with the emulator) and noVNC.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         libasound2t64 libdbus-1-3 libegl1 libfontconfig1 libgl1 libnss3 \
@@ -53,9 +54,10 @@ RUN apt-get update \
         libxcb-xfixes0 libxcb-xinerama0 libxcb-xkb1 libxcomposite1 \
         libxcursor1 libxdamage1 libxi6 libxkbcommon-x11-0 libxkbfile1 \
         libxrandr2 libxtst6 \
-        novnc python3-websockify x11vnc xvfb \
+        novnc python3-websockify tigervnc-standalone-server \
     && rm -rf /var/lib/apt/lists/* \
-    && ln -sf vnc.html /usr/share/novnc/index.html
+    && ln -sf vnc.html /usr/share/novnc/index.html \
+    && mkdir -m 1777 -p /tmp/.X11-unix
 COPY --from=sdk /opt/android /opt/android
 ENV ANDROID_HOME=/opt/android \
     ANDROID_SDK_ROOT=/opt/android \
@@ -68,6 +70,10 @@ RUN cd /opt/android/emulator \
 
 RUN useradd --create-home --uid 1000 --user-group android
 COPY --chown=android:android avd/ /home/android/.android/avd/
+# Without this the emulator covers the screen with a warning about nested
+# virtualization, which is how farm nodes in VMs run it.
+COPY --chown=android:android \
+    ["config/Emulator.conf", "/home/android/.config/Android Open Source Project/"]
 COPY --chmod=755 start.sh /usr/local/bin/start-device
 ENV EMULATOR_ADDITIONAL_ARGS="" \
     WEB_VNC=true

@@ -17,6 +17,7 @@ RUN apt-get update \
         openssh-server sudo ca-certificates curl less nano procps \
     && rm -rf /var/lib/apt/lists/* \
     && ln -sf vnc.html /usr/share/novnc/index.html \
+    && mkdir -m 1777 -p /tmp/.X11-unix \
     # Each container makes its own host keys at start.
     && rm -f /etc/ssh/ssh_host_*
 RUN useradd --create-home --shell /bin/bash --uid 1000 --user-group farm \

@@ -34,8 +34,8 @@ variable "emulator_args" {
 
 variable "memory" {
   type        = number
-  description = "Memory reserved per device, in MiB. Nomad packs nodes by this number."
-  default     = 3072
+  description = "Memory reserved per device, in MiB. Nomad packs nodes by this number. Measured with the 2 GB guest: 4096 with the screen; without it 3584 (see README)."
+  default     = 4096
 }
 
 variable "cpu" {
@@ -47,7 +47,7 @@ variable "cpu" {
 variable "boot_timeout" {
   type        = string
   description = "Longest time from placement (image pull included) to a booted device."
-  default     = "10m"
+  default     = "15m"
 }
 
 variable "node_class" {
@@ -136,7 +136,10 @@ job "android-tv" {
 
       config {
         image = var.image
-        ports = var.vnc ? ["adb", "vnc"] : ["adb"]
+        # Several GB: Docker's default of 5 minutes fails the first lease on a
+        # node without the image. boot_timeout bounds the whole start anyway.
+        image_pull_timeout = "30m"
+        ports              = var.vnc ? ["adb", "vnc"] : ["adb"]
         devices = [
           {
             host_path      = "/dev/kvm"

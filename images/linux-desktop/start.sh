@@ -50,7 +50,7 @@ done
 
 as_farm env DISPLAY=:0 dbus-launch --exit-with-session startxfce4 &
 pids+=($!)
-as_farm websockify --web /usr/share/novnc 6080 localhost:5900 &
+as_farm websockify --web /usr/share/novnc 6080 127.0.0.1:5900 &
 pids+=($!)
 /usr/sbin/sshd -D -e &
 pids+=($!)

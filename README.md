@@ -4,9 +4,9 @@ A device farm for coding agents: agents lease Android, Android TV, Windows, Linu
 macOS devices through an MCP server, test their changes on them and hand them back. Devices run
 as Nomad jobs on a few machines, each open to the farm on its own schedule.
 
-Status: the broker and its MCP server work against Nomad, with an Android emulator template and
-a fake device for tests. Nodes open and close on a weekly schedule, and the owner overrides it
-with the `farm` CLI.
+Status: the broker and its MCP server work against Nomad, with templates for Android, Android TV
+and Linux desktop devices (see [Device types](#device-types)) and a fake device for tests. Nodes
+open and close on a weekly schedule, and the owner overrides it with the `farm` CLI.
 
 ## How it works
 
@@ -330,7 +330,7 @@ The farm-specific parts are keys in the job's `meta` block:
 | `farm_preference`     | no                | Integer; among templates matching a request the highest is used. Default 0.                    |
 | `farm_description`    | no                | One line shown to agents.                                                                      |
 | `farm_endpoints`      | yes               | Comma-separated port labels of the group `network` handed to agents, such as `adb,vnc`.        |
-| `farm_hint_<label>`   | no                | How to connect to that endpoint; `{host}`, `{port}` and `{address}` (`host:port`) are filled in. |
+| `farm_hint_<label>`   | no                | How to connect to that endpoint; `{host}`, `{port}`, `{address}` (`host:port`) and `{alloc_id}` are filled in. The allocation id is a random UUID Nomad makes for each lease, which the task sees as `NOMAD_ALLOC_ID`: a template can use it as a per-lease password. |
 | `farm_ready`          | yes               | `tcp` or `exec`: how the broker decides the device has booted.                                 |
 | `farm_ready_port`     | for `tcp`         | Port label that must accept a TCP connection.                                                  |
 | `farm_ready_task`     | for `exec`        | Task to run the check command in.                                                              |
@@ -341,6 +341,101 @@ The farm-specific parts are keys in the job's `meta` block:
 The broker refuses to start when a template breaks these rules, and names the file and the
 rule. Nomad packs devices on nodes by their `resources`, so a template's `memory` and `cpu` are
 the farm's capacity model: measure them on a real node.
+
+## Device types
+
+The templates in `jobs/` ship in the broker image. Each runs a Docker container on a Linux
+x86_64 node; the address in a lease's endpoints is the node's (or its `farm_address`).
+
+| Device          | Template                  | Image                                                  | Endpoints                       |
+| --------------- | ------------------------- | ------------------------------------------------------ | ------------------------------- |
+| `android`       | `android.nomad.hcl`       | [`budtmo/docker-android`](https://github.com/budtmo/docker-android) | `adb`, `vnc` (unless `vnc = false`) |
+| `android-tv`    | `android-tv.nomad.hcl`    | built from `images/android-tv`                         | `adb`, `vnc` (unless `vnc = false`) |
+| `linux-desktop` | `linux-desktop.nomad.hcl` | built from `images/linux-desktop`                      | `ssh`, `vnc`                    |
+
+`vnc` is always noVNC: open `http://<address>/?autoconnect=true` in a browser. The image
+workflow publishes the built images with the broker, as `ghcr.io/<owner>/device-farm-android-tv`
+and `ghcr.io/<owner>/device-farm-linux-desktop`, tagged like the broker; pin the tag or digest
+in each template's `image` variable.
+
+### Android
+
+An Android 14 phone emulator (`Samsung Galaxy S10` profile by default). Agents run
+`adb connect <address>`. Variables: `image`, `device_profile`, `vnc`, `emulator_args` (passed
+as the image's `EMULATOR_ADDITIONAL_ARGS`, such as `-memory 3072`), `memory`, `cpu`,
+`boot_timeout`, `node_class`. With `vnc = false` the lease has no `vnc` endpoint and the
+emulator runs without a window.
+
+### Android TV
+
+Android 14 TV in the same emulator, 1080p, from the newest Android TV system image Google
+publishes for x86 hosts (`system-images;android-34;android-tv;x86`; newer TV images exist only
+for arm64). The image of `budtmo/docker-android` holds only the phone system image and knows no
+TV profiles, so `images/android-tv` is an image of its own: the emulator, platform-tools and the
+TV system image, each pinned by SHA-256, with Xvfb, x11vnc and noVNC for the screen.
+
+The TV system image is a release build that requires adb authorization, and the emulator
+authorizes only the adb server running next to it. So the `adb` endpoint is that server, not
+the device's adb port, and `adb connect` does not apply:
+
+```sh
+export ADB_SERVER_SOCKET=tcp:<address>   # or adb -H <host> -P <port> ...
+adb devices                              # emulator-5554, the TV
+adb install app.apk
+```
+
+Variables: `image`, `vnc`, `emulator_args` (such as `-memory 1536 -cores 4`), `memory`, `cpu`,
+`boot_timeout`, `node_class`.
+
+### Linux desktop
+
+Debian 13 with XFCE on a 1920x1080 TigerVNC display. The agent logs in over SSH as `farm`, with
+the password the `ssh` endpoint's hint gives: the lease's allocation id, a random UUID Nomad
+makes for each lease. Every lease has its own password and none is built into the image; after
+the first login an agent may add its key to `~/.ssh/authorized_keys`. Without `sshpass`, a
+script can pass the password with `SSH_ASKPASS` and `SSH_ASKPASS_REQUIRE=force`. `farm` has
+passwordless sudo, and SSH sessions get `DISPLAY=:0`, so a program started over SSH shows up in
+VNC; `xdotool` and `scrot` are installed. Variables: `image`, `memory`, `cpu`, `screen`,
+`boot_timeout`, `node_class`.
+
+### Node requirements
+
+- Nomad's Docker driver; the templates need no privileged containers, volumes or extra
+  capabilities.
+- `android` and `android-tv`: `/dev/kvm` on the node, which the Docker driver passes to the
+  container as a device. In a VM that means nested virtualization.
+- Disk for the images, which the node should keep between leases (Docker image GC off): see the
+  sizes below.
+
+### Measurements
+
+Measured through the broker on a Linux VM node with nested KVM and no GPU, with the images
+already on the node. An emulator's memory is mostly anonymous: the guest's RAM (2 GB in both
+profiles), which Android fills soon after boot, plus the emulator's own buffers for software
+rendering. The rest of the container's usage is page cache, which the kernel reclaims under the
+limit, but an emulator that keeps less than a few hundred MB of cache thrashes and is killed.
+So `memory` should be the anonymous peak under load plus about 400 MB.
+
+| Device, mode                | Suggested `memory` | Measured                                                  | Ready after start | Stop on release |
+| --------------------------- | ------------------ | --------------------------------------------------------- | ----------------- | --------------- |
+| `android`, screen           | 4096               | about 3.4 GB container peak                               | about 3 min       | 2.6 s           |
+| `android`, no screen        | 4096               | 3.2 GB anonymous before boot ends; 3290 MB is not enough   | -                 | 2.6 s           |
+| `android-tv`, screen        | 4096               | 3.1 GB anonymous idle, 3.5 GB under `monkey`; 3584 MB is not enough | 44 s | 3.9 s      |
+| `android-tv`, no screen     | 3584 (not yet run under load at that limit) | 2.9 GB anonymous idle, 3.1 GB under `monkey`; 2700 MB is not enough | 44 s | 3.7 s |
+| `linux-desktop`, idle       | 1024               | 0.13 GB anonymous, 0.3 GB with cache                      | 2 s               | 0.9 s           |
+| `linux-desktop`, Firefox    | 1024               | 0.65 GB anonymous with five tabs, inside a 1024 MB limit  | -                 | -               |
+
+On `android-tv` the screen costs about 0.2 GB: the emulator renders the same frames without a
+window. A smaller guest saves about as much as it gives up: `emulator_args = "-memory 1536"`
+on `android-tv` without a screen took about 0.5 GB off while idle. Each figure is per device;
+Nomad places a device only where its whole `memory` is free. "Ready after start" counts from
+the task's start on the node; a lease that waits for room or pulls the image takes longer.
+
+Images, unpacked and as pulled (gzip): `budtmo/docker-android` 8.0 GB; `android-tv` 10.2 GB and
+1.5 GB (the system image alone is 8.6 GB unpacked); `linux-desktop` 0.8 GB and 0.3 GB. The
+emulator templates set `image_pull_timeout` to 30 minutes: Docker's default of 5 minutes is
+shorter than the first pull of an emulator image on a typical connection, and that lease
+would fail.
 
 ## Development
 
