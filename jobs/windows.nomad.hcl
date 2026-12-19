@@ -4,8 +4,10 @@
 # configured Windows disk, and farm-windows, which runs each lease on a
 # qcow2 overlay in the container's writable layer: the reference disk is
 # never written, and the overlay goes with the container when the lease
-# ends. The image exists only in the Docker of the node that built it, so
-# leases run only on nodes that have it (see `node_class`).
+# ends. An image built with a saved VM (the default) resumes Windows from
+# memory instead of booting it: a lease is ready in about 15 seconds, not 50.
+# The image exists only in the Docker of the node that built it, so leases
+# run only on nodes that have it (see `node_class`).
 #
 # Agents get SSH (PowerShell) and Remote Desktop, both signing in as `farm`
 # with the lease secret as password: the allocation id, which Nomad makes
@@ -31,19 +33,19 @@ variable "windows_version" {
 
 variable "guest_memory" {
   type        = string
-  description = "Memory of the Windows VM, as QEMU's -m takes it."
+  description = "Memory of the Windows VM, as QEMU's -m takes it. An image with a saved VM uses the memory it was saved with."
   default     = "4G"
 }
 
 variable "guest_cpus" {
   type        = number
-  description = "vCPUs of the Windows VM."
+  description = "vCPUs of the Windows VM. An image with a saved VM uses the count it was saved with."
   default     = 2
 }
 
 variable "memory" {
   type        = number
-  description = "Memory reserved per device, in MiB: the VM plus QEMU. Nomad packs nodes by it."
+  description = "Memory reserved per device, in MiB. A 4G VM takes about 4.1 GiB with QEMU; Nomad packs nodes by this."
   default     = 4608
 }
 

@@ -3,7 +3,7 @@
 #
 #   farm-windows              run a lease (the template's task)
 #   farm-windows capture DIR  boot once, then save the disk and the VM's
-#                             memory into DIR (build.sh --snapshot)
+#                             memory into DIR (build.sh)
 #
 # The reference disk in the image is never written. A lease runs on a qcow2
 # overlay in the container's writable layer, so whatever it changes goes
@@ -17,7 +17,7 @@
 # marker that farm-windows-ready reports.
 #
 # When the image holds a saved VM (snapshot.qcow2 and state), a lease resumes
-# it instead of booting Windows, and also sets the guest's clock.
+# it instead of booting Windows.
 #
 # Environment:
 #   FARM_PASSWORD   the lease password: 12 to 64 letters, digits and - (leases)
@@ -79,16 +79,21 @@ qemu-img create -q -f qcow2 -F qcow2 -b "$top" "$disk"
 cp "$image_dir/vars.fd" "$run_dir/vars.fd"
 chmod 0644 "$run_dir/vars.fd"
 
+hyperv=hv-relaxed,hv-vapic,hv-spinlocks=0xfff,hv-vpindex,hv-runtime,hv-synic,hv-stimer
+hyperv+=,hv-stimer-direct,hv-time,hv-frequencies,hv-reset,hv-ipi,hv-tlbflush,hv-tlbflush-ext
+hyperv+=,hv-xmm-input,hv-crash
+
 args=(
     -nodefaults
     -name windows,process=windows
     # The machine dockur installed Windows on, device by device and slot by
     # slot, so that Windows finds the hardware it knows. Only the install
     # media are gone, and the network is QEMU's own user mode with the two
-    # forwarded ports.
+    # forwarded ports. The Hyper-V enlightenments are listed, where dockur
+    # passes the host's through: QEMU cannot save a VM with passthrough.
     -machine type=q35,smm=off,graphics=off,vmport=off,dump-guest-core=off,hpet=off,accel=kvm
     -global kvm-pit.lost_tick_policy=discard
-    -cpu host,kvm=on,l3-cache=on,+hypervisor,migratable=no,-vmx,-invtsc,arch_capabilities=off,hv_passthrough,-hv-avic,-hv-evmcs
+    -cpu "host,kvm=on,l3-cache=on,+hypervisor,migratable=no,-vmx,-invtsc,arch_capabilities=off,$hyperv"
     -smp "$cores,sockets=1,dies=1,cores=$cores,threads=1"
     -m "$ram"
     -display "vnc=unix:$run_dir/vnc.sock"
@@ -111,6 +116,9 @@ args=(
     -object rng-random,id=objrng0,filename=/dev/urandom
     -device virtio-rng-pci,rng=objrng0,id=rng0,bus=pcie.0
     -fw_cfg name=opt/org.tianocore/UninstallMemAttrProtocol,string=y
+    # A new generation ID at every start: Windows reseeds its random number
+    # generator when it changes, so resumed copies of one VM do not share it.
+    -device vmgenid,guid=auto
 )
 $restore && args+=(-incoming defer)
 
@@ -170,16 +178,18 @@ if $restore; then
 fi
 
 guest() {
-    ssh -i "$image_dir/admin_key" -p 22 -o BatchMode=yes -o ConnectTimeout=5 \
-        -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
+    ssh -i "$image_dir/admin_key" -p 22 -o BatchMode=yes \
+        -o ConnectTimeout="${connect_timeout:-5}" -o StrictHostKeyChecking=no \
+        -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
         "$user@127.0.0.1" "$@"
 }
 
-# Runs a PowerShell script in the guest.
+# Runs PowerShell statements in the guest, joined into one line: the image's
+# sshd hands commands to PowerShell (oem/setup.ps1). Stops at the first error.
+# A busy guest (Defender scanning after a resume) can take seconds to answer.
 powershell() {
-    local encoded
-    encoded=$(printf '%s' "$1" | iconv -f UTF-8 -t UTF-16LE | base64 -w0)
-    guest "powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand $encoded"
+    local IFS=';'
+    connect_timeout=60 guest "\$ErrorActionPreference = 'Stop';$*"
 }
 
 deadline=$((SECONDS + ssh_timeout))
@@ -207,16 +217,18 @@ if [ "$mode" = capture ]; then
 fi
 
 # The lease password, for SSH, Remote Desktop and the console's automatic
-# sign-in after a reboot. A resumed VM also needs the current time.
-script="\$ErrorActionPreference = 'Stop'
-\$p = ConvertTo-SecureString '$password' -AsPlainText -Force
-Set-LocalUser -Name '$user' -Password \$p
-Set-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon' -Name DefaultPassword -Value '$password'"
-if $restore; then
-    script+="
-Set-Date -Date ([DateTimeOffset]::FromUnixTimeSeconds($(date +%s)).LocalDateTime) | Out-Null"
-fi
-powershell "$script" >/dev/null || die "could not set the lease password"
+# sign-in after a reboot. And the time, in UTC like the VM's clock: a resumed
+# VM wakes at the time it was saved. PowerShell adds its own age to the time
+# sent, which covers a slow start.
+winlogon='HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+powershell \
+    "\$p = ConvertTo-SecureString '$password' -AsPlainText -Force" \
+    "Set-LocalUser -Name '$user' -Password \$p" \
+    "Set-ItemProperty -Path '$winlogon' -Name DefaultPassword -Value '$password'" \
+    "Set-TimeZone -Id 'UTC'" \
+    "\$now = [DateTimeOffset]::FromUnixTimeMilliseconds($(date +%s%3N)).UtcDateTime" \
+    "Set-Date -Date (\$now + ((Get-Date) - (Get-Process -Id \$PID).StartTime)) | Out-Null" \
+    >/dev/null || die "could not set the lease password"
 
 touch "$run_dir/ready"
 log "ready after $(elapsed)"

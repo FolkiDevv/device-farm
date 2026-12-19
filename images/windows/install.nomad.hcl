@@ -53,10 +53,9 @@ variable "namespace" {
   default = "default"
 }
 
-variable "node_class" {
+variable "node" {
   type        = string
-  description = "Build on a node of this class; empty for any Linux x86_64 node."
-  default     = ""
+  description = "ID of the node that runs build.sh: the disk must land on it."
 }
 
 job "windows-image-install" {
@@ -75,6 +74,12 @@ job "windows-image-install" {
       unlimited = false
     }
 
+    # build.sh reads the result from this node's allocation directory.
+    constraint {
+      attribute = "${node.unique.id}"
+      value     = var.node
+    }
+
     constraint {
       attribute = "${attr.kernel.name}"
       value     = "linux"
@@ -83,14 +88,6 @@ job "windows-image-install" {
     constraint {
       attribute = "${attr.cpu.arch}"
       value     = "amd64"
-    }
-
-    dynamic "constraint" {
-      for_each = var.node_class == "" ? [] : [var.node_class]
-      content {
-        attribute = "${node.class}"
-        value     = constraint.value
-      }
     }
 
     network {

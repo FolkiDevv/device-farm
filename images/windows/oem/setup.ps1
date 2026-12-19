@@ -91,6 +91,10 @@ Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Power\PowerSettings\0e796bdb-100d-47d
 & powercfg.exe /change standby-timeout-ac 0
 & powercfg.exe /hibernate off
 
+# The VM's clock runs in UTC (the container's zone), and Windows reads it as
+# its own zone's time. farm-windows sets this again for each lease.
+Set-TimeZone -Id 'UTC'
+
 # No "finish setting up your device" and tips after a sign-in.
 Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\CloudContent' 'DisableWindowsConsumerFeatures' 1
 Set-Reg 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\CloudContent' 'DisableSoftLanding' 1

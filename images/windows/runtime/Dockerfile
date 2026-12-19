@@ -8,7 +8,7 @@
 # pushed anywhere (the disk holds a Windows installation).
 
 ARG BASE
-FROM ${BASE} AS runtime
+FROM ${BASE}
 RUN apt-get update \
     && apt-get install -y --no-install-recommends openssh-client \
     && rm -rf /var/lib/apt/lists/*
@@ -21,9 +21,3 @@ COPY --chmod=0444 code.fd vars.fd mac /opt/farm/windows/
 COPY --chmod=0444 disk.qcow2 /opt/farm/windows/disk.qcow2
 EXPOSE 22 3389
 ENTRYPOINT ["/usr/bin/tini", "-s", "--", "/usr/local/bin/farm-windows"]
-
-# Optional second stage (build.sh --snapshot): the disk after one boot and
-# the VM's memory at the moment SSH answered, so that leases resume instead
-# of booting.
-FROM runtime AS snapshot
-COPY --chmod=0444 snapshot.qcow2 state state.env /opt/farm/windows/

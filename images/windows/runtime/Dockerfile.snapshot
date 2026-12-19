@@ -1,0 +1,10 @@
+# syntax=docker/dockerfile:1
+#
+# The saved VM on top of the Windows device image (build.sh, unless
+# --no-snapshot): the disk after one boot and the VM's memory once Windows
+# had settled, saved by `farm-windows capture`. Leases then resume that VM
+# instead of booting it.
+
+ARG BASE
+FROM ${BASE}
+COPY --chmod=0444 snapshot.qcow2 state state.env /opt/farm/windows/
