@@ -1,0 +1,225 @@
+#!/bin/bash
+# Runs one Windows VM: the device image's entrypoint (see Dockerfile).
+#
+#   farm-windows              run a lease (the template's task)
+#   farm-windows capture DIR  boot once, then save the disk and the VM's
+#                             memory into DIR (build.sh --snapshot)
+#
+# The reference disk in the image is never written. A lease runs on a qcow2
+# overlay in the container's writable layer, so whatever it changes goes
+# with the container when the lease ends. Ports 22 (SSH) and 3389 (RDP) of
+# the container are forwarded into the VM by QEMU's user-mode network, which
+# needs nothing from the node but /dev/kvm.
+#
+# Once the VM answers on SSH, the container signs in with its own key (the
+# image's administrators_authorized_keys) and sets the account's password to
+# FARM_PASSWORD, the lease secret (its allocation id). Then it writes the
+# marker that farm-windows-ready reports.
+#
+# When the image holds a saved VM (snapshot.qcow2 and state), a lease resumes
+# it instead of booting Windows, and also sets the guest's clock.
+#
+# Environment:
+#   FARM_PASSWORD   the lease password: 12 to 64 letters, digits and - (leases)
+#   FARM_USER       the Windows account (default: farm)
+#   RAM_SIZE        guest memory, as QEMU's -m takes it (default: 4G)
+#   CPU_CORES       guest vCPUs (default: 2)
+#   SSH_TIMEOUT     seconds to wait for SSH in the guest (default: 600)
+#   SETTLE          capture: seconds to let Windows go idle after SSH
+#                   answers, before saving it (default: 180)
+
+set -euo pipefail
+
+image_dir=/opt/farm/windows
+run_dir=/var/lib/farm-windows
+mode=${1:-lease}
+user=${FARM_USER:-farm}
+ram=${RAM_SIZE:-4G}
+cores=${CPU_CORES:-2}
+ssh_timeout=${SSH_TIMEOUT:-600}
+
+log() { printf '%s farm-windows: %s\n' "$(date -u +%H:%M:%S.%3N)" "$*"; }
+die() { log "$*"; exit 1; }
+
+started=$(date +%s.%N)
+elapsed() { awk -v s="$started" -v n="$(date +%s.%N)" 'BEGIN { printf "%.1fs", n - s }'; }
+
+[[ $user =~ ^[A-Za-z0-9_-]{1,20}$ ]] || die "FARM_USER is not a plain account name"
+
+restore=false
+case $mode in
+    lease)
+        password=${FARM_PASSWORD:-}
+        [[ $password =~ ^[A-Za-z0-9-]{12,64}$ ]] ||
+            die "FARM_PASSWORD must be 12 to 64 letters, digits and -"
+        top=$image_dir/disk.qcow2
+        if [ -f "$image_dir/state" ]; then
+            restore=true
+            top=$image_dir/snapshot.qcow2
+            # A saved state loads only into the machine it was saved from.
+            # shellcheck source=/dev/null
+            . "$image_dir/state.env"
+        fi
+        disk=$run_dir/disk.qcow2
+        ;;
+    capture)
+        out=${2:?usage: farm-windows capture DIR}
+        mkdir -p "$out"
+        top=$image_dir/disk.qcow2
+        disk=$out/snapshot.qcow2
+        ;;
+    *) die "unknown mode $mode" ;;
+esac
+
+mkdir -p "$run_dir"
+rm -f "$run_dir/ready"
+# The VM's disk: an overlay on the image's disk, never the disk itself.
+qemu-img create -q -f qcow2 -F qcow2 -b "$top" "$disk"
+# UEFI variables are written at boot: each VM gets its own copy.
+cp "$image_dir/vars.fd" "$run_dir/vars.fd"
+chmod 0644 "$run_dir/vars.fd"
+
+args=(
+    -nodefaults
+    -name windows,process=windows
+    # The machine dockur installed Windows on, device by device and slot by
+    # slot, so that Windows finds the hardware it knows. Only the install
+    # media are gone, and the network is QEMU's own user mode with the two
+    # forwarded ports.
+    -machine type=q35,smm=off,graphics=off,vmport=off,dump-guest-core=off,hpet=off,accel=kvm
+    -global kvm-pit.lost_tick_policy=discard
+    -cpu host,kvm=on,l3-cache=on,+hypervisor,migratable=no,-vmx,-invtsc,arch_capabilities=off,hv_passthrough,-hv-avic,-hv-evmcs
+    -smp "$cores,sockets=1,dies=1,cores=$cores,threads=1"
+    -m "$ram"
+    -display "vnc=unix:$run_dir/vnc.sock"
+    -device virtio-vga
+    -qmp "unix:$run_dir/qmp.sock,server=on,wait=off"
+    -serial null
+    -device qemu-xhci,id=xhci,p2=7,p3=7
+    -device usb-tablet
+    -netdev "user,id=hostnet0,hostfwd=tcp::22-:22,hostfwd=tcp::3389-:3389"
+    -device "virtio-net-pci,id=net0,netdev=hostnet0,romfile=,mac=$(cat "$image_dir/mac")"
+    -object iothread,id=io2
+    -drive "file=$disk,id=data3,format=qcow2,cache=writeback,discard=unmap,detect-zeroes=unmap,if=none"
+    -device virtio-scsi-pci,id=data3,bus=pcie.0,addr=0xa,iothread=io2,hotplug=off
+    -device scsi-hd,drive=data3,bus=data3.0,channel=0,scsi-id=0,lun=0,rotation_rate=1,bootindex=3
+    -rtc base=localtime
+    -global ICH9-LPC.disable_s3=1
+    -global ICH9-LPC.disable_s4=1
+    -drive "file=$image_dir/code.fd,if=pflash,unit=0,format=raw,readonly=on"
+    -drive "file=$run_dir/vars.fd,if=pflash,unit=1,format=raw"
+    -object rng-random,id=objrng0,filename=/dev/urandom
+    -device virtio-rng-pci,rng=objrng0,id=rng0,bus=pcie.0
+    -fw_cfg name=opt/org.tianocore/UninstallMemAttrProtocol,string=y
+)
+$restore && args+=(-incoming defer)
+
+qemu-system-x86_64 "${args[@]}" &
+qemu=$!
+# Release ends the lease: no clean shutdown is needed, the disk goes away.
+trap 'kill "$qemu" 2>/dev/null || :' TERM INT
+log "qemu started (pid $qemu, $mode, restore: $restore)"
+
+# Runs QMP commands, one JSON object per argument, and prints the last
+# reply. Waits for the socket while QEMU starts.
+qmp() {
+    python3 - "$run_dir/qmp.sock" "$@" <<'EOF'
+import json, socket, sys, time
+for _ in range(100):
+    try:
+        s = socket.socket(socket.AF_UNIX)
+        s.connect(sys.argv[1])
+        break
+    except OSError:
+        time.sleep(0.1)
+f = s.makefile("rw")
+f.readline()
+reply = None
+for cmd in ['{"execute":"qmp_capabilities"}'] + sys.argv[2:]:
+    f.write(cmd + "\n")
+    f.flush()
+    while True:
+        reply = json.loads(f.readline())
+        if "event" not in reply:
+            break
+    if "error" in reply:
+        sys.exit("qmp: " + json.dumps(reply))
+print(json.dumps(reply))
+EOF
+}
+
+# Waits until the outgoing or incoming migration is over.
+migration_done() {
+    local status
+    while :; do
+        status=$(qmp '{"execute":"query-migrate"}')
+        case $status in
+            *'"status": "completed"'*) return 0 ;;
+            *'"status": "failed"'* | *'"status": "cancelled"'*) die "migration: $status" ;;
+        esac
+        kill -0 "$qemu" 2>/dev/null || die "qemu exited during the migration"
+        sleep 0.1
+    done
+}
+
+if $restore; then
+    qmp '{"execute":"migrate-incoming","arguments":{"uri":"file:'"$image_dir"'/state"}}' >/dev/null
+    migration_done
+    qmp '{"execute":"cont"}' >/dev/null
+    log "state loaded after $(elapsed)"
+fi
+
+guest() {
+    ssh -i "$image_dir/admin_key" -p 22 -o BatchMode=yes -o ConnectTimeout=5 \
+        -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
+        "$user@127.0.0.1" "$@"
+}
+
+# Runs a PowerShell script in the guest.
+powershell() {
+    local encoded
+    encoded=$(printf '%s' "$1" | iconv -f UTF-8 -t UTF-16LE | base64 -w0)
+    guest "powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand $encoded"
+}
+
+deadline=$((SECONDS + ssh_timeout))
+until guest 'exit 0' 2>/dev/null; do
+    kill -0 "$qemu" 2>/dev/null || die "the VM stopped before SSH answered"
+    ((SECONDS < deadline)) || die "no SSH from the guest after ${ssh_timeout}s"
+    sleep 1
+done
+log "guest SSH answers after $(elapsed)"
+
+if [ "$mode" = capture ]; then
+    settle=${SETTLE:-180}
+    log "letting Windows settle for ${settle}s"
+    sleep "$settle"
+    # Paused, the disk and the memory agree; the file holds the memory and
+    # every device's state, the overlay the disk.
+    qmp '{"execute":"stop"}' \
+        '{"execute":"migrate","arguments":{"uri":"file:'"$out"'/state"}}' >/dev/null
+    migration_done
+    qmp '{"execute":"quit"}' >/dev/null || :
+    wait "$qemu" || :
+    printf 'ram=%q\ncores=%q\n' "$ram" "$cores" >"$out/state.env"
+    log "saved after $(elapsed): $(du -h --apparent-size "$out/state" | cut -f1) of memory state"
+    exit 0
+fi
+
+# The lease password, for SSH, Remote Desktop and the console's automatic
+# sign-in after a reboot. A resumed VM also needs the current time.
+script="\$ErrorActionPreference = 'Stop'
+\$p = ConvertTo-SecureString '$password' -AsPlainText -Force
+Set-LocalUser -Name '$user' -Password \$p
+Set-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon' -Name DefaultPassword -Value '$password'"
+if $restore; then
+    script+="
+Set-Date -Date ([DateTimeOffset]::FromUnixTimeSeconds($(date +%s)).LocalDateTime) | Out-Null"
+fi
+powershell "$script" >/dev/null || die "could not set the lease password"
+
+touch "$run_dir/ready"
+log "ready after $(elapsed)"
+
+wait "$qemu" || :
+log "the VM stopped"
