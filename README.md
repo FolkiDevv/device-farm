@@ -420,13 +420,14 @@ So `memory` should be the anonymous peak under load plus about 400 MB.
 | --------------------------- | ------------------ | --------------------------------------------------------- | ----------------- | --------------- |
 | `android`, screen           | 4096               | about 3.4 GB container peak                               | about 3 min       | 2.6 s           |
 | `android`, no screen        | 4096               | 3.2 GB anonymous before boot ends; 3290 MB is not enough   | -                 | 2.6 s           |
-| `android-tv`, screen        | 4096               | 3.1 GB anonymous idle, 3.5 GB under `monkey`; 3584 MB is not enough | 44 s | 3.9 s      |
-| `android-tv`, no screen     | 3584 (not yet run under load at that limit) | 2.9 GB anonymous idle, 3.1 GB under `monkey`; 2700 MB is not enough | 44 s | 3.7 s |
+| `android-tv`, screen        | 4096               | 3.1 GB anonymous idle, 3.5 GB under `monkey`; 3584 MB is not enough | 44-66 s | 3.9 s      |
+| `android-tv`, no screen     | 4096               | 2.9 GB anonymous idle, 3.4 GB under longer `monkey` runs; 3584 MB leaves 0.13 GB of cache | 44-66 s | 3.7 s |
 | `linux-desktop`, idle       | 1024               | 0.13 GB anonymous, 0.3 GB with cache                      | 2 s               | 0.9 s           |
 | `linux-desktop`, Firefox    | 1024               | 0.65 GB anonymous with five tabs, inside a 1024 MB limit  | -                 | -               |
 
-On `android-tv` the screen costs about 0.2 GB: the emulator renders the same frames without a
-window. A smaller guest saves about as much as it gives up: `emulator_args = "-memory 1536"`
+On `android-tv` the screen costs about 0.2 GB, too little to change `memory`: the emulator
+renders the same frames without a window. Ready times grow when other emulators boot on the
+node at the same time (44 s alone, 66 s next to a booting phone). A smaller guest saves about as much as it gives up: `emulator_args = "-memory 1536"`
 on `android-tv` without a screen took about 0.5 GB off while idle. Each figure is per device;
 Nomad places a device only where its whole `memory` is free. "Ready after start" counts from
 the task's start on the node; a lease that waits for room or pulls the image takes longer.

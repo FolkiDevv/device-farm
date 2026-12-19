@@ -34,7 +34,7 @@ variable "emulator_args" {
 
 variable "memory" {
   type        = number
-  description = "Memory reserved per device, in MiB. Nomad packs nodes by this number. Measured with the 2 GB guest: 4096 with the screen; without it 3584 (see README)."
+  description = "Memory reserved per device, in MiB. Nomad packs nodes by this number. Measured with the 2 GB guest, with or without the screen (see README)."
   default     = 4096
 }
 
