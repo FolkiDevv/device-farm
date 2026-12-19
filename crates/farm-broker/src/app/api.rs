@@ -242,6 +242,13 @@ async fn owner_open(
     }
 }
 
+async fn owner_resume(State(broker): State<Broker>, Path(name): Path<String>) -> Response {
+    match broker.resume_node(&name).await {
+        Ok(status) => Json(status).into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
 /// Builds the broker's HTTP router.
 pub(super) fn router(
     broker: Broker,
@@ -275,6 +282,7 @@ pub(super) fn router(
         .route("/leases/release", post(owner_release))
         .route("/nodes/{name}/close", post(owner_close))
         .route("/nodes/{name}/open", post(owner_open))
+        .route("/nodes/{name}/resume", post(owner_resume))
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&tokens),
             require_owner,

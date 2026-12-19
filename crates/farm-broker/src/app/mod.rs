@@ -11,6 +11,8 @@ mod lease;
 mod mcp;
 mod nodes;
 mod nomad;
+mod placement;
+mod schedule;
 mod template;
 
 use std::net::SocketAddr;

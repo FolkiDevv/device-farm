@@ -4,7 +4,7 @@
 //! A background loop reconciles all leases every few seconds: it ends
 //! leases whose term, wait or boot time ran out, ends leases lost with
 //! their node, checks whether booting devices are ready, applies node
-//! overrides, and keeps a snapshot for listings and status.
+//! schedules and overrides, and keeps a snapshot for listings and status.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -20,10 +20,11 @@ use crate::app::duration::{add, parse_duration};
 use crate::app::lease::{
     self, Action, LeaseFacts, LeaseRecord, LeaseState, LeaseView, RECORD_PREFIX, Reason,
 };
-use crate::app::nodes::{EligibilityFix, NodeView, Override, eligibility_fix, override_path};
+use crate::app::nodes::{self, Hours, NodeFix, NodeView, Override, Rules, node_fix, override_path};
 use crate::app::nomad::{
     AllocStub, JobStub, NodeStub, Nomad, NomadConfig, NomadError, PlacementFailure, VariableStub,
 };
+use crate::app::schedule::{OpenTimes, Schedule, is_node_name};
 use crate::app::template::{
     self, META_DURATION, META_HOLDER, META_MAX_TOTAL, META_WAIT_UNTIL, ReadyCheck, Template,
 };
@@ -135,6 +136,8 @@ struct Inner {
     nomad: Nomad,
     settings: Settings,
     templates: Vec<Template>,
+    /// Node hours; `None` keeps every node open.
+    schedule: Option<Schedule>,
     snapshot: RwLock<Snapshot>,
     /// Bumped after every reconcile pass; waiters watch it.
     changed: watch::Sender<u64>,
@@ -161,6 +164,7 @@ pub(super) struct Setup {
     pub(crate) nomad: NomadConfig,
     pub(crate) templates_dir: PathBuf,
     pub(crate) template_vars_dir: Option<PathBuf>,
+    pub(crate) schedule: Option<Schedule>,
     pub(crate) settings: Settings,
 }
 
@@ -174,6 +178,7 @@ impl Setup {
             },
             templates_dir: config.templates_dir.clone(),
             template_vars_dir: config.template_vars_dir.clone(),
+            schedule: config.schedule().cloned(),
             settings: Settings {
                 lease_default: config.lease_default,
                 lease_max: config.lease_max,
@@ -242,6 +247,7 @@ impl Broker {
                 nomad,
                 settings: setup.settings,
                 templates,
+                schedule: setup.schedule,
                 snapshot: RwLock::new(Snapshot::default()),
                 changed,
                 wake: Notify::new(),
@@ -253,7 +259,58 @@ impl Broker {
         // One pass before serving, so the first answers already know the
         // nodes and the leases that survived a restart.
         broker.pass().await;
+        broker.check_schedule_names();
         Ok(broker)
+    }
+
+    /// Warns about names in the schedule file that Nomad does not know, and
+    /// about nodes the file leaves out (they stay closed).
+    fn check_schedule_names(&self) {
+        let Some(schedule) = &self.inner.schedule else {
+            return;
+        };
+        let nodes = self.nodes();
+        if nodes.is_empty() {
+            return; // Nomad was not reachable; nothing to compare with.
+        }
+        for name in schedule.node_names() {
+            if !nodes.iter().any(|node| node.name == name) {
+                tracing::warn!(node = %name, "the schedule names a node Nomad does not know");
+            }
+        }
+        for node in &nodes {
+            if schedule.open_times(&node.name, Timestamp::now()).is_none() {
+                tracing::warn!(node = %node.name, "node is not in the schedule file; it stays closed");
+            }
+        }
+    }
+
+    /// Timing settings for node state: the schedule's, or without one no
+    /// margin and the configured grace for manual closes.
+    fn rules(&self) -> Rules {
+        self.inner.schedule.as_ref().map_or(
+            Rules {
+                close_margin: Duration::ZERO,
+                grace: self.inner.settings.close_grace,
+            },
+            |schedule| Rules {
+                close_margin: schedule.close_margin,
+                grace: schedule.grace,
+            },
+        )
+    }
+
+    /// Where a node's hours come from and what they are around `now`.
+    fn hours(&self, node: &str, now: Timestamp) -> (Hours, OpenTimes) {
+        self.inner.schedule.as_ref().map_or_else(
+            || (Hours::Unscheduled, OpenTimes::always(now)),
+            |schedule| {
+                schedule.open_times(node, now).map_or_else(
+                    || (Hours::Unlisted, OpenTimes::never(now)),
+                    |times| (Hours::Scheduled, times),
+                )
+            },
+        )
     }
 
     /// Runs the reconcile loop until the task is dropped.
@@ -710,7 +767,8 @@ impl Broker {
         Ok(self.status())
     }
 
-    /// Opens a node, optionally only until a given time.
+    /// Opens a node, optionally only until a given time. With a schedule the
+    /// time is required: the node returns to its schedule when it comes.
     pub(crate) async fn open_node(
         &self,
         name: &str,
@@ -719,35 +777,83 @@ impl Broker {
         if !is_node_name(name) {
             return Err(BrokerError::Invalid(format!("Invalid node name {name:?}.")));
         }
+        if until.is_none() && self.inner.schedule.is_some() {
+            return Err(BrokerError::Invalid(
+                "Nodes follow a schedule: give `for` or `until` to open a node outside it, \
+                 or resume the node to return it to its schedule."
+                    .to_owned(),
+            ));
+        }
         let node_id = self.node_id(name).await?;
         let now = Timestamp::now();
         if until.is_some_and(|until| until <= now) {
             return Err(BrokerError::Invalid("`until` is in the past.".to_owned()));
         }
         let pass = self.inner.pass_lock.lock().await;
-        match until {
+        if let Some(until) = until {
             // Open with an end: keep an override so it lapses back later.
-            Some(until) => {
-                let override_ = Override {
-                    open: true,
-                    until: Some(until),
-                    reason: String::new(),
-                    evict_at: None,
-                    set_at: now,
-                };
-                self.put_override(name, &override_).await?;
-            }
-            // Open for good: drop the override, the default is open.
-            None => {
-                self.inner
-                    .nomad
-                    .delete_variable(&override_path(name))
-                    .await?;
-            }
+            // The next pass sets eligibility, minding the close margin.
+            let override_ = Override {
+                open: true,
+                until: Some(until),
+                reason: String::new(),
+                evict_at: None,
+                set_at: now,
+            };
+            self.put_override(name, &override_).await?;
+        } else {
+            // Open for good (no schedule): drop the override, the default
+            // is open, and the broker leaves eligibility alone from now on.
+            self.inner
+                .nomad
+                .delete_variable(&override_path(name))
+                .await?;
+            self.inner.nomad.set_eligibility(&node_id, true).await?;
         }
-        self.inner.nomad.set_eligibility(&node_id, true).await?;
         drop(pass);
         tracing::info!(node = %name, ?until, "node opened");
+        self.refresh().await;
+        Ok(self.status())
+    }
+
+    /// Drops a node's override: it follows its schedule again (without a
+    /// schedule, it opens). Ending an opening this way gives the leases on
+    /// the node the grace from now.
+    pub(crate) async fn resume_node(&self, name: &str) -> Result<FarmStatus, BrokerError> {
+        if !is_node_name(name) {
+            return Err(BrokerError::Invalid(format!("Invalid node name {name:?}.")));
+        }
+        let node_id = self.node_id(name).await?;
+        let now = Timestamp::now();
+        let pass = self.inner.pass_lock.lock().await;
+        let path = override_path(name);
+        let stored = self
+            .inner
+            .nomad
+            .variable(&path)
+            .await?
+            .and_then(|var| Override::from_items(&var.items).map(|o| (o, var.modify_index)));
+        match stored {
+            // Ending an opening early is like its time running out now:
+            // leases on the node get the grace from now, not from the end
+            // of the last window. The lapsed override is deleted after it.
+            Some((o, index)) if o.open && o.active(now) => {
+                let ended = Override {
+                    until: Some(now),
+                    ..o
+                };
+                self.inner
+                    .nomad
+                    .put_variable(&path, &ended.to_items(), index)
+                    .await?;
+            }
+            _ => self.inner.nomad.delete_variable(&path).await?,
+        }
+        if self.inner.schedule.is_none() {
+            self.inner.nomad.set_eligibility(&node_id, true).await?;
+        }
+        drop(pass);
+        tracing::info!(node = %name, "node override dropped");
         self.refresh().await;
         Ok(self.status())
     }
@@ -876,7 +982,7 @@ impl Broker {
             .filter(|stub| stub.status == "ready" || !ready.contains(stub.name.as_str()))
         {
             let path = override_path(&stub.name);
-            let manual = if known.contains(path.as_str()) {
+            let stored = if known.contains(path.as_str()) {
                 nomad
                     .variable(&path)
                     .await?
@@ -884,47 +990,48 @@ impl Broker {
             } else {
                 None
             };
-            if let Err(error) = self.fix_eligibility(stub, manual.as_ref(), now).await {
-                tracing::warn!(node = %stub.name, %error, "cannot apply node override");
+            let (hours, times) = self.hours(&stub.name, now);
+            let rules = self.rules();
+            let timing = nodes::timing(hours, times, stored.as_ref(), rules, now);
+            let fix = node_fix(stub, &timing, stored.as_ref(), rules.grace, now);
+            if let Err(error) = self.apply_node_fix(stub, fix, &timing).await {
+                tracing::warn!(node = %stub.name, %error, "cannot update the node in Nomad");
             }
-            let meta = if stub.status == "ready" {
-                nomad.node(&stub.id).await?.meta
-            } else {
-                None
+            let details = match nomad.node(&stub.id).await {
+                Ok(details) => Some(details),
+                // Collected between the listing and now.
+                Err(error) if error.is_not_found() => None,
+                Err(error) => return Err(error),
             };
-            nodes.push(NodeView::from_parts(
-                stub,
-                meta.as_ref(),
-                manual.as_ref().filter(|o| o.active(now)),
-                allocs,
-                now,
-            ));
+            nodes.push(NodeView::from_parts(stub, details, timing, allocs));
         }
         nodes.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(nodes)
     }
 
-    async fn fix_eligibility(
+    async fn apply_node_fix(
         &self,
         stub: &NodeStub,
-        manual: Option<&Override>,
-        now: Timestamp,
+        fix: NodeFix,
+        timing: &nodes::Timing,
     ) -> Result<(), NomadError> {
         let nomad = &self.inner.nomad;
-        match eligibility_fix(stub, manual, now) {
-            EligibilityFix::Set(eligible) => nomad.set_eligibility(&stub.id, eligible).await,
-            EligibilityFix::Expire => {
-                // A lapsed close reopens the node; a lapsed open needs
-                // nothing (open is the default until schedules exist).
-                if manual.is_some_and(|o| !o.open) {
-                    nomad.set_eligibility(&stub.id, true).await?;
-                }
-                nomad.delete_variable(&override_path(&stub.name)).await?;
-                tracing::info!(node = %stub.name, "node override lapsed");
-                Ok(())
-            }
-            EligibilityFix::Keep => Ok(()),
+        if let Some(eligible) = fix.eligible {
+            nomad.set_eligibility(&stub.id, eligible).await?;
+            tracing::info!(
+                node = %stub.name,
+                state = ?timing.state,
+                control = ?timing.control,
+                next_change_at = ?timing.next_change_at,
+                "node {}",
+                if eligible { "opened" } else { "closed to new devices" },
+            );
         }
+        if fix.delete_override {
+            nomad.delete_variable(&override_path(&stub.name)).await?;
+            tracing::info!(node = %stub.name, "node override lapsed");
+        }
+        Ok(())
     }
 
     /// Reads the lease records, deleting those whose job Nomad has
@@ -1046,11 +1153,6 @@ impl Broker {
             },
         }
     }
-}
-
-/// A plausible node name: Nomad's own names are short and printable.
-fn is_node_name(name: &str) -> bool {
-    !name.is_empty() && name.len() <= 64 && name.chars().all(|c| c.is_ascii_graphic())
 }
 
 /// Parses an owner-supplied `for` duration or `until` time into an end time.

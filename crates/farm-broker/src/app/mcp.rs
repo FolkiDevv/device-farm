@@ -121,6 +121,11 @@ fn next_step(lease: &LeaseView) -> String {
             "The device is booting. Call get_lease with wait_seconds=60 until state is ready."
                 .to_owned()
         }
+        LeaseState::Ready if lease.reason == Some(Reason::NodeClosed) => {
+            "The device's node has closed: finish before ends_at, when the device is stopped \
+             (renewing cannot extend past it), and release_device when done."
+                .to_owned()
+        }
         LeaseState::Ready => {
             "Connect to the endpoints. Renew before expires_at if you need more time, and \
              release_device when done."
@@ -277,9 +282,11 @@ impl FarmMcp {
     #[tool(
         name = "farm_status",
         description = "Show the farm: the device types you can lease, and each node: whether \
-        it is up, whether it is open for new devices (and if closed, why and until when), \
-        free memory and running devices. Use it to pick a device type or to judge how long a \
-        queued lease may wait.",
+        it is up; its state (open: takes new devices; closing: its opening ends soon, no new \
+        devices; closed: no new devices, running ones end at leases_end_at); what decides it \
+        (schedule, manual, default or nomad); when it next changes (next_change_at, opens_at, \
+        closes_at); free memory and running devices. Nodes open on a schedule, so use it to \
+        pick a device type or to judge how long a queued lease may wait.",
         annotations(read_only_hint = true)
     )]
     fn farm_status(&self) -> Result<String, String> {

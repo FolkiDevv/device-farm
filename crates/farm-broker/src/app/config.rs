@@ -12,6 +12,7 @@ use std::time::Duration;
 use reqwest::Url;
 
 use crate::app::duration::parse_duration;
+use crate::app::schedule::Schedule;
 
 /// Shortest token the broker accepts.
 const MIN_TOKEN_LEN: usize = 24;
@@ -58,6 +59,10 @@ pub struct Config {
     /// Host names accepted in the `Host` header of MCP requests. Empty
     /// accepts any host; the bearer token is the access control.
     pub allowed_hosts: Vec<String>,
+    /// The node schedule file, if any. Without one every node is open.
+    pub schedule_file: Option<PathBuf>,
+    /// The schedule read from `schedule_file` at startup.
+    schedule: Option<Schedule>,
 }
 
 impl std::fmt::Debug for Config {
@@ -82,11 +87,18 @@ impl std::fmt::Debug for Config {
             .field("close_grace", &self.close_grace)
             .field("reconcile_interval", &self.reconcile_interval)
             .field("allowed_hosts", &self.allowed_hosts)
+            .field("schedule_file", &self.schedule_file)
+            .field("schedule_loaded", &self.schedule.is_some())
             .finish()
     }
 }
 
 impl Config {
+    /// The node schedule, if a schedule file is configured.
+    pub(super) const fn schedule(&self) -> Option<&Schedule> {
+        self.schedule.as_ref()
+    }
+
     /// Reads the configuration from the process environment.
     ///
     /// # Errors
@@ -153,6 +165,13 @@ impl Config {
             ));
         }
 
+        let schedule_file = get("FARM_SCHEDULE_FILE").map(PathBuf::from);
+        let schedule = schedule_file
+            .as_deref()
+            .map(Schedule::load)
+            .transpose()
+            .map_err(|error| ConfigError(format!("FARM_SCHEDULE_FILE: {error}")))?;
+
         let config = Self {
             listen,
             nomad_addr,
@@ -178,6 +197,8 @@ impl Config {
                         .collect()
                 })
                 .unwrap_or_default(),
+            schedule_file,
+            schedule,
         };
         if config.lease_default > config.lease_max || config.lease_max > config.lease_max_total {
             return Err(ConfigError(
@@ -261,6 +282,50 @@ mod tests {
             config.allowed_hosts,
             ["farm.example.com", "farm.example.com:8443"]
         );
+    }
+
+    #[test]
+    fn reads_the_schedule_file_or_refuses_to_start() {
+        let config = Config::from_lookup(env(&BASE)).unwrap();
+        assert!(config.schedule().is_none(), "no file: every node is open");
+
+        let dir = std::env::temp_dir().join(format!("farm-config-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = dir.join("schedule.yaml");
+        std::fs::write(
+            &good,
+            "timezone: UTC\nclose_margin: 15m\ngrace: 10m\nnodes:\n  node-a:\n    windows:\n      - { days: mon-fri, from: \"09:00\", to: \"17:00\" }\n",
+        )
+        .unwrap();
+        let bad = dir.join("broken.yaml");
+        std::fs::write(&bad, "timezone: UTC\nclose_margin: 15m\ngrace: 10m\nnodes:\n  node-a:\n    windows:\n      - { days: someday, from: \"09:00\", to: \"17:00\" }\n").unwrap();
+        let missing = dir.join("missing.yaml");
+
+        let with = |path: &std::path::Path| {
+            let path = path.display().to_string();
+            let mut pairs: Vec<(&str, String)> =
+                BASE.iter().map(|(k, v)| (*k, (*v).to_owned())).collect();
+            pairs.push(("FARM_SCHEDULE_FILE", path));
+            Config::from_lookup(move |key| {
+                pairs
+                    .iter()
+                    .find(|(name, _)| *name == key)
+                    .map(|(_, value)| value.clone())
+            })
+        };
+        let config = with(&good).unwrap();
+        assert_eq!(
+            config.schedule().map(|s| s.close_margin),
+            Some(Duration::from_mins(15))
+        );
+        let error = with(&bad).unwrap_err().to_string();
+        assert!(
+            error.contains("FARM_SCHEDULE_FILE") && error.contains("someday"),
+            "{error}"
+        );
+        let error = with(&missing).unwrap_err().to_string();
+        assert!(error.contains("cannot read"), "{error}");
+        std::fs::remove_dir_all(&dir).unwrap_or_default();
     }
 
     #[test]

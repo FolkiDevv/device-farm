@@ -16,6 +16,7 @@ use serde_json::Value;
 
 use crate::app::duration::parse_duration;
 use crate::app::nomad::{Nomad, NomadError};
+use crate::app::placement::Placement;
 
 /// Dispatch metadata the broker sets on every lease. Templates must accept
 /// these keys in `parameterized.meta_required` or `meta_optional`.
@@ -77,6 +78,8 @@ pub(super) struct Template {
     pub(crate) boot_timeout: Duration,
     /// Memory the device reserves, in MiB (sum over tasks).
     pub(crate) memory_mb: u64,
+    /// Which nodes the job can run on.
+    pub(crate) placement: Placement,
 }
 
 /// Why a template was rejected.
@@ -400,6 +403,7 @@ impl Template {
             ready,
             boot_timeout,
             memory_mb,
+            placement: Placement::from_job(job),
         })
     }
 

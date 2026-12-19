@@ -245,6 +245,19 @@ plugin "raw_exec" {{
                 cluster
             }
 
+            /// The dev agent's node name (the machine's host name).
+            pub(crate) fn dev_node_name(&self) -> String {
+                let nodes = self.get("/v1/nodes").expect("Nomad lists its nodes");
+                nodes
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|node| node["Name"] != "lossy")
+                    .and_then(|node| node["Name"].as_str())
+                    .unwrap()
+                    .to_owned()
+            }
+
             fn get(&self, path: &str) -> Option<Value> {
                 let response = raw_http::blocking_get(&format!("{}{path}", self.address()))?;
                 serde_json::from_str(&response).ok()
@@ -429,6 +442,8 @@ plugin "raw_exec" {{
             pub(crate) queue_wait_default: &'static str,
             /// Extra lines for the fake template's variable file.
             pub(crate) fake_vars: String,
+            /// A schedule file; `{node}` stands for the dev agent's node name.
+            pub(crate) schedule: Option<String>,
         }
 
         impl Default for BrokerOptions {
@@ -437,6 +452,7 @@ plugin "raw_exec" {{
                     lease_default: "30m",
                     queue_wait_default: "15m",
                     fake_vars: String::new(),
+                    schedule: None,
                 }
             }
         }
@@ -447,6 +463,7 @@ plugin "raw_exec" {{
             pub(crate) broker: Option<RunningBroker>,
             pub(crate) mcp: RunningService<RoleClient, ()>,
             pub(crate) http: reqwest::Client,
+            config: Config,
             _templates: Scratch,
         }
 
@@ -478,7 +495,14 @@ plugin "raw_exec" {{
                 )
                 .unwrap();
 
-                let env = [
+                let schedule_file = broker.schedule.as_ref().map(|text| {
+                    let path = templates.path().join("schedule.yaml");
+                    std::fs::write(&path, text.replace("{node}", &cluster.dev_node_name()))
+                        .unwrap();
+                    path
+                });
+
+                let mut env = vec![
                     ("FARM_LISTEN", "127.0.0.1:0".to_owned()),
                     ("NOMAD_ADDR", cluster.address()),
                     ("FARM_AGENT_TOKEN", AGENT_TOKEN.to_owned()),
@@ -493,26 +517,73 @@ plugin "raw_exec" {{
                     ),
                     ("FARM_CLOSE_GRACE", "2s".to_owned()),
                 ];
+                if let Some(path) = &schedule_file {
+                    env.push(("FARM_SCHEDULE_FILE", path.display().to_string()));
+                }
                 let config = Config::from_lookup(|key| {
                     env.iter()
                         .find(|(name, _)| *name == key)
                         .map(|(_, value)| value.clone())
                 })
                 .unwrap();
-                let running = farm_broker::start(config).await.unwrap();
-                let addr = running.local_addr();
-
-                let transport = StreamableHttpClientTransport::from_config(
-                    StreamableHttpClientTransportConfig::with_uri(format!("http://{addr}/mcp"))
-                        .auth_header(AGENT_TOKEN),
-                );
-                let mcp = ().serve(transport).await.unwrap();
+                let running = farm_broker::start(config.clone()).await.unwrap();
+                let mcp = connect(running.local_addr()).await;
                 Self {
                     cluster,
                     broker: Some(running),
                     mcp,
                     http: reqwest::Client::new(),
+                    config,
                     _templates: templates,
+                }
+            }
+
+            /// Stops the broker and starts a new one with the same
+            /// configuration, the way a redeploy does.
+            pub(crate) async fn restart_broker(&mut self) {
+                if let Some(broker) = self.broker.take() {
+                    broker.shutdown().await;
+                }
+                let running = farm_broker::start(self.config.clone()).await.unwrap();
+                self.mcp = connect(running.local_addr()).await;
+                self.broker = Some(running);
+            }
+
+            /// A `farm` CLI client with `token`.
+            pub(crate) fn farm_cli(&self, token: &str) -> farm_cli::Client {
+                farm_cli::Client::new(&format!("http://{}", self.addr()), token).unwrap()
+            }
+
+            /// One node as `farm_status` shows it to agents.
+            pub(crate) async fn node(&self, name: &str) -> Value {
+                let status = self.call("farm_status", json!({})).await;
+                status["nodes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|node| node["name"] == name)
+                    .unwrap_or_else(|| panic!("no node {name}: {status:#}"))
+                    .clone()
+            }
+
+            /// Polls `farm_status` until the node satisfies `done`.
+            pub(crate) async fn wait_node(
+                &self,
+                name: &str,
+                limit: Duration,
+                done: impl Fn(&Value) -> bool,
+            ) -> Value {
+                let deadline = Instant::now() + limit;
+                loop {
+                    let node = self.node(name).await;
+                    if done(&node) {
+                        return node;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "node {name} never got there: {node:#}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(200)).await;
                 }
             }
 
@@ -605,7 +676,7 @@ plugin "raw_exec" {{
                         CallToolRequestParams::new(tool.to_owned()).with_arguments(arguments),
                     )
                     .await
-                    .unwrap();
+                    .unwrap_or_else(|error| panic!("{tool}: {error:?}"));
                 let text = result
                     .content
                     .first()
@@ -651,6 +722,13 @@ plugin "raw_exec" {{
                         Instant::now() < deadline,
                         "lease {lease_id} never got there; last seen: {lease:#}"
                     );
+                    // `wait_seconds` only holds the call until the lease is
+                    // ready or ended: a ready lease answers at once. Without
+                    // a pause the loop opens hundreds of connections a
+                    // second, enough to run Windows out of local ports.
+                    if lease["state"] == "ready" {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
                 }
             }
 
@@ -695,6 +773,15 @@ plugin "raw_exec" {{
                     broker.shutdown().await;
                 }
             }
+        }
+
+        /// An MCP client logged in as an agent.
+        async fn connect(addr: SocketAddr) -> RunningService<RoleClient, ()> {
+            let transport = StreamableHttpClientTransport::from_config(
+                StreamableHttpClientTransportConfig::with_uri(format!("http://{addr}/mcp"))
+                    .auth_header(AGENT_TOKEN),
+            );
+            ().serve(transport).await.unwrap()
         }
 
         /// Whether the endpoint accepts a TCP connection.
@@ -1208,6 +1295,389 @@ plugin "raw_exec" {{
                 .collect();
             assert_eq!(lossy.len(), 1, "{status:#}");
             assert_eq!(lossy[0]["up"], true, "{status:#}");
+            farm.stop().await;
+        }
+    }
+
+    /// Node schedules: windows a few seconds long, built around the current
+    /// time, so every transition happens within the test.
+    mod schedule {
+        use std::time::Duration;
+
+        use farm_cli::{ClientError, OpenUntil, Pause};
+        use jiff::tz::TimeZone;
+        use jiff::{SignedDuration, Timestamp};
+        use serde_json::{Value, json};
+
+        use super::support::{AGENT_TOKEN, BrokerOptions, ClusterOptions, Farm, OWNER_TOKEN};
+
+        const DAY: SignedDuration = SignedDuration::from_hours(24);
+
+        fn secs(n: i64) -> SignedDuration {
+            SignedDuration::from_secs(n)
+        }
+
+        /// `now + offset`, cut to a whole second as the schedule file has it.
+        fn from_now(offset: SignedDuration) -> Timestamp {
+            let at = Timestamp::now() + offset;
+            Timestamp::from_second(at.as_second()).unwrap()
+        }
+
+        fn ts(value: &Value) -> Timestamp {
+            value
+                .as_str()
+                .unwrap_or_else(|| panic!("not a time: {value}"))
+                .parse()
+                .unwrap()
+        }
+
+        /// A schedule with one daily window for the dev node, in UTC.
+        fn schedule(margin: &str, grace: &str, from: Timestamp, to: Timestamp) -> String {
+            let clock = |at: Timestamp| {
+                at.to_zoned_datetime(TimeZone::UTC)
+                    .strftime("%H:%M:%S")
+                    .to_string()
+            };
+            format!(
+                "timezone: UTC\nclose_margin: {margin}\ngrace: {grace}\nnodes:\n  \"{{node}}\":\n    windows:\n      - {{ days: mon-sun, from: \"{}\", to: \"{}\" }}\n",
+                clock(from),
+                clock(to),
+            )
+        }
+
+        async fn start_farm(schedule: String) -> (Farm, String) {
+            let farm = Farm::start(
+                ClusterOptions::default(),
+                BrokerOptions {
+                    schedule: Some(schedule),
+                    ..BrokerOptions::default()
+                },
+            )
+            .await;
+            let node = farm.cluster.dev_node_name();
+            (farm, node)
+        }
+
+        async fn sleep_until(at: Timestamp) {
+            let left = at.duration_since(Timestamp::now());
+            if let Ok(left) = Duration::try_from(left) {
+                tokio::time::sleep(left).await;
+            }
+        }
+
+        #[tokio::test]
+        #[ignore = "needs a nomad binary; see the module docs"]
+        async fn window_opens_closes_early_and_ends_leases_after_grace() {
+            let start = from_now(secs(30));
+            let end = start + secs(50);
+            let (farm, node) = start_farm(schedule("20s", "10s", start, end)).await;
+
+            // Before the window: closed by the schedule, opening at its start.
+            let before = farm.node(&node).await;
+            assert!(Timestamp::now() < start, "the farm took too long to start");
+            assert_eq!(before["state"], "closed", "{before:#}");
+            assert_eq!(before["control"], "schedule");
+            assert_eq!(ts(&before["opens_at"]), start);
+            assert_eq!(ts(&before["next_change_at"]), start);
+
+            // A lease waits and names the opening.
+            let first = farm
+                .lease(json!({ "device": "fake", "holder": "first" }))
+                .await;
+            let queued = farm
+                .wait_for(&first, Duration::from_secs(20), |lease| {
+                    lease["reason"] == "node_closed"
+                })
+                .await;
+            assert_eq!(queued["state"], "queued");
+            assert_eq!(ts(&queued["next_open_at"]), start, "{queued:#}");
+
+            // The window opens: the node takes the lease.
+            farm.wait_ready(&first).await;
+            assert!(Timestamp::now() >= start);
+            let open = farm.node(&node).await;
+            assert_eq!(open["state"], "open", "{open:#}");
+            assert_eq!(ts(&open["closes_at"]), end);
+            assert_eq!(ts(&open["next_change_at"]), end - secs(20));
+
+            // Less than the margin left: no new leases, running ones go on.
+            let closing = farm
+                .wait_node(&node, Duration::from_mins(1), |node| {
+                    node["state"] == "closing"
+                })
+                .await;
+            assert!(Timestamp::now() >= end - secs(20));
+            assert_eq!(ts(&closing["next_change_at"]), end, "{closing:#}");
+            assert_eq!(ts(&closing["opens_at"]), start + DAY);
+            let second = farm
+                .lease(json!({ "device": "fake", "holder": "second" }))
+                .await;
+            let waiting = farm
+                .wait_for(&second, Duration::from_secs(10), |lease| {
+                    lease["reason"] == "node_closed"
+                })
+                .await;
+            assert_eq!(waiting["state"], "queued", "{waiting:#}");
+            assert_eq!(ts(&waiting["next_open_at"]), start + DAY);
+            let running = farm.call("get_lease", json!({ "lease_id": first })).await;
+            assert_eq!(running["state"], "ready", "{running:#}");
+            assert!(running["reason"].is_null(), "{running:#}");
+
+            // The window ends: the lease learns why and until when it runs.
+            let ending = farm
+                .wait_for(&first, Duration::from_mins(1), |lease| {
+                    lease["reason"] == "node_closed"
+                })
+                .await;
+            assert_eq!(ending["state"], "ready", "{ending:#}");
+            assert_eq!(ts(&ending["ends_at"]), end + secs(10));
+            assert_eq!(ts(&ending["next_open_at"]), start + DAY);
+            let message = ending["message"].as_str().unwrap();
+            assert!(message.contains("closed by its schedule"), "{message}");
+
+            // After the grace the broker stops it.
+            let ended = farm
+                .wait_for(&first, Duration::from_secs(30), |lease| {
+                    lease["state"] == "ended"
+                })
+                .await;
+            assert!(Timestamp::now() >= end + secs(9), "ended before the grace");
+            assert_eq!(ended["reason"], "node_closed", "{ended:#}");
+            assert_eq!(ts(&ended["next_open_at"]), start + DAY);
+            let message = ended["message"].as_str().unwrap();
+            assert!(
+                message.contains("closed by its schedule") && message.contains("reopens"),
+                "{message}"
+            );
+            farm.stop().await;
+        }
+
+        #[tokio::test]
+        #[ignore = "needs a nomad binary; see the module docs"]
+        async fn manual_open_beats_a_closed_schedule_and_lapses() {
+            // The window is hours away: the schedule keeps the node closed.
+            let window = from_now(SignedDuration::from_hours(6));
+            let (farm, node) = start_farm(schedule(
+                "5s",
+                "5s",
+                window,
+                window + SignedDuration::from_hours(1),
+            ))
+            .await;
+            assert_eq!(farm.node(&node).await["state"], "closed");
+
+            // The agent token cannot run the owner's commands.
+            let agent = farm.farm_cli(AGENT_TOKEN);
+            let refused = [
+                agent.open(&node, &OpenUntil::For("1m".to_owned())).await,
+                agent
+                    .pause(
+                        &node,
+                        &Pause {
+                            for_: Some("1m".to_owned()),
+                            ..Pause::default()
+                        },
+                    )
+                    .await,
+                agent.resume(&node).await,
+                agent.status().await,
+            ];
+            for result in refused {
+                assert!(
+                    matches!(result, Err(ClientError::Forbidden(_))),
+                    "{result:?}"
+                );
+            }
+            assert_eq!(farm.node(&node).await["state"], "closed");
+
+            // With a schedule, opening needs an end.
+            let (status, body) = farm
+                .owner(&format!("/api/nodes/{node}/open"), json!({}))
+                .await;
+            assert_eq!(status, 400, "{body:#}");
+
+            let owner = farm.farm_cli(OWNER_TOKEN);
+            let until = from_now(secs(25));
+            let reply = owner.open(&node, &OpenUntil::Until(until)).await.unwrap();
+            let opened = reply["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|n| n["name"] == node)
+                .unwrap()
+                .clone();
+            assert_eq!(opened["state"], "open", "{opened:#}");
+            assert_eq!(opened["control"], "manual");
+            assert_eq!(ts(&opened["closes_at"]), until);
+
+            let lease = farm.lease(json!({ "device": "fake" })).await;
+            farm.wait_ready(&lease).await;
+            let closing = farm
+                .wait_node(&node, Duration::from_secs(30), |n| n["state"] == "closing")
+                .await;
+            assert_eq!(closing["control"], "manual", "{closing:#}");
+
+            // The opening lapses: back to the schedule, and the lease ends
+            // after the grace counted from the opening's end.
+            let ended = farm
+                .wait_for(&lease, Duration::from_secs(40), |l| l["state"] == "ended")
+                .await;
+            assert!(
+                Timestamp::now() >= until + secs(4),
+                "ended before the grace"
+            );
+            assert_eq!(ended["reason"], "node_closed", "{ended:#}");
+            let back = farm.node(&node).await;
+            assert_eq!(back["state"], "closed", "{back:#}");
+            assert_eq!(back["control"], "schedule");
+            assert_eq!(ts(&back["opens_at"]), window);
+
+            // Resuming the schedule early ends the opening now: the lease on
+            // the node gets the grace from that moment.
+            owner
+                .open(&node, &OpenUntil::For("10m".to_owned()))
+                .await
+                .unwrap();
+            let lease = farm.lease(json!({ "device": "fake" })).await;
+            farm.wait_ready(&lease).await;
+            let resumed_at = Timestamp::now();
+            let reply = owner.resume(&node).await.unwrap();
+            let resumed = reply["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|n| n["name"] == node)
+                .unwrap()
+                .clone();
+            assert_eq!(resumed["state"], "closed", "{resumed:#}");
+            assert_eq!(resumed["control"], "schedule");
+            let closing = farm.call("get_lease", json!({ "lease_id": lease })).await;
+            assert_eq!(closing["state"], "ready", "{closing:#}");
+            assert_eq!(closing["reason"], "node_closed");
+            assert!(
+                ts(&closing["ends_at"]) >= resumed_at + secs(4),
+                "{closing:#}"
+            );
+            let ended = farm
+                .wait_for(&lease, Duration::from_secs(30), |l| l["state"] == "ended")
+                .await;
+            assert_eq!(ended["reason"], "node_closed", "{ended:#}");
+            farm.stop().await;
+        }
+
+        #[tokio::test]
+        #[ignore = "needs a nomad binary; see the module docs"]
+        async fn pause_beats_an_open_window_and_lapses() {
+            let hour = SignedDuration::from_hours(1);
+            let (farm, node) =
+                start_farm(schedule("5s", "5s", from_now(-hour), from_now(hour))).await;
+            let running = farm.lease(json!({ "device": "fake" })).await;
+            farm.wait_ready(&running).await;
+
+            let owner = farm.farm_cli(OWNER_TOKEN);
+            let until = from_now(secs(15));
+            owner
+                .pause(
+                    &node,
+                    &Pause {
+                        until: Some(until),
+                        reason: Some("maintenance".to_owned()),
+                        grace: Some("2s".to_owned()),
+                        ..Pause::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let paused = farm.node(&node).await;
+            assert_eq!(paused["state"], "closed", "{paused:#}");
+            assert_eq!(paused["control"], "manual");
+            assert_eq!(ts(&paused["opens_at"]), until);
+
+            let ended = farm
+                .wait_for(&running, Duration::from_secs(20), |l| l["state"] == "ended")
+                .await;
+            assert_eq!(ended["reason"], "node_closed", "{ended:#}");
+            assert!(ended["message"].as_str().unwrap().contains("maintenance"));
+
+            // A new lease waits for the pause to end, then starts.
+            let waiting = farm.lease(json!({ "device": "fake" })).await;
+            let queued = farm
+                .wait_for(&waiting, Duration::from_secs(10), |l| {
+                    l["reason"] == "node_closed"
+                })
+                .await;
+            assert_eq!(ts(&queued["next_open_at"]), until, "{queued:#}");
+            farm.wait_ready(&waiting).await;
+            assert!(Timestamp::now() >= until);
+            let back = farm.node(&node).await;
+            assert_eq!(back["control"], "schedule", "{back:#}");
+            assert_eq!(back["state"], "open");
+            farm.stop().await;
+        }
+
+        #[tokio::test]
+        #[ignore = "needs a nomad binary; see the module docs"]
+        async fn restarts_keep_leases_overrides_and_deadlines() {
+            let end = from_now(secs(45));
+            let (mut farm, node) =
+                start_farm(schedule("5s", "20s", from_now(-secs(120)), end)).await;
+            let first = farm.lease(json!({ "device": "fake" })).await;
+            let ready = farm.wait_ready(&first).await;
+
+            // Mid-window: the lease and its term survive a restart.
+            farm.restart_broker().await;
+            let after = farm.call("get_lease", json!({ "lease_id": first })).await;
+            assert_eq!(after["state"], "ready", "{after:#}");
+            assert_eq!(after["expires_at"], ready["expires_at"]);
+            assert_eq!(farm.node(&node).await["control"], "schedule");
+
+            // Mid-grace: the deadline stays where the window's end put it.
+            farm.wait_for(&first, Duration::from_mins(1), |l| {
+                l["reason"] == "node_closed"
+            })
+            .await;
+            sleep_until(end + secs(5)).await;
+            farm.restart_broker().await;
+            let after = farm.call("get_lease", json!({ "lease_id": first })).await;
+            assert_eq!(
+                after["state"], "ready",
+                "a restart must not cut the grace: {after:#}"
+            );
+            assert_eq!(ts(&after["ends_at"]), end + secs(20));
+            farm.wait_for(&first, Duration::from_secs(40), |l| l["state"] == "ended")
+                .await;
+            assert!(Timestamp::now() >= end + secs(19), "ended before the grace");
+
+            // A manual opening survives a restart, and so does the grace
+            // after it lapses.
+            let until = from_now(secs(25));
+            farm.farm_cli(OWNER_TOKEN)
+                .open(&node, &OpenUntil::Until(until))
+                .await
+                .unwrap();
+            let second = farm.lease(json!({ "device": "fake" })).await;
+            farm.wait_ready(&second).await;
+            farm.restart_broker().await;
+            let opened = farm.node(&node).await;
+            assert_eq!(opened["control"], "manual", "{opened:#}");
+            assert_eq!(ts(&opened["closes_at"]), until);
+
+            sleep_until(until + secs(5)).await;
+            farm.restart_broker().await;
+            let after = farm.call("get_lease", json!({ "lease_id": second })).await;
+            assert_eq!(
+                after["state"], "ready",
+                "a restart must not cut the grace: {after:#}"
+            );
+            assert_eq!(ts(&after["ends_at"]), until + secs(20));
+            let ended = farm
+                .wait_for(&second, Duration::from_secs(40), |l| l["state"] == "ended")
+                .await;
+            assert!(
+                Timestamp::now() >= until + secs(19),
+                "ended before the grace"
+            );
+            assert_eq!(ended["reason"], "node_closed");
             farm.stop().await;
         }
     }

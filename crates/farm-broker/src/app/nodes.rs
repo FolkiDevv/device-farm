@@ -1,20 +1,29 @@
-//! Node state as the farm sees it: up or down, open or closed, and why.
+//! Node state as the farm sees it: up or down, open, closing or closed, who
+//! decided that, and when it changes next.
 //!
-//! "Closed" means the broker does not start new devices there. The broker
-//! closes a node by marking it ineligible in Nomad; the reason and the time
-//! the node reopens live in a Nomad variable (`farm/nodes/<name>`), so they
-//! survive a broker restart without a database of its own.
+//! A node's hours come from the schedule file (or "always open" without
+//! one); a manual override from the owner beats them until it lapses. The
+//! broker turns both into one timeline ([`OpenTimes`]) and reads the state
+//! off it: open, closing (the opening ends within `close_margin`: no new
+//! devices, running ones continue) or closed (running devices end `grace`
+//! after the opening ended). It applies the state as the node's eligibility
+//! in Nomad.
 //!
-//! Today a node is closed only by a manual override from the owner. Step 4
-//! adds per-node schedules; they plug in where [`NodeView::from_parts`] falls
-//! back to "open by default".
+//! Nothing here keeps state of its own. The override lives in a Nomad
+//! variable (`farm/nodes/<name>`) and the rest follows from the schedule and
+//! the clock, so a restarted broker reaches the same answers. A lapsed
+//! override is kept until the grace after its end has passed, because that
+//! end is when the node closed.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use serde::Serialize;
 
-use crate::app::nomad::{AllocStub, NodeStub};
+use crate::app::duration::add;
+use crate::app::nomad::{AllocStub, Node, NodeStub};
+use crate::app::schedule::OpenTimes;
 
 /// Variable path prefix for node overrides.
 const OVERRIDE_PREFIX: &str = "farm/nodes/";
@@ -41,7 +50,7 @@ pub(super) fn override_path(node: &str) -> String {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Override {
     pub(crate) open: bool,
-    /// When the override lapses and the node returns to its default.
+    /// When the override lapses and the node returns to its schedule.
     pub(crate) until: Option<Timestamp>,
     pub(crate) reason: String,
     /// For a close: when leases still running on the node are ended.
@@ -87,18 +96,165 @@ impl Override {
     pub(crate) fn active(&self, now: Timestamp) -> bool {
         self.until.is_none_or(|until| now < until)
     }
+
+    /// Whether a lapsed override is no longer needed: the grace after its
+    /// end has passed.
+    pub(crate) fn spent(&self, now: Timestamp, grace: Duration) -> bool {
+        self.until.is_some_and(|until| now >= add(until, grace))
+    }
+}
+
+/// Where a node's hours come from, before any override.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Hours {
+    /// No schedule file: always open.
+    Unscheduled,
+    /// The node's windows in the schedule file.
+    Scheduled,
+    /// A schedule file that does not list the node: never open.
+    Unlisted,
+}
+
+/// Timing settings for node state.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Rules {
+    /// New devices stop this long before an opening ends.
+    pub(crate) close_margin: Duration,
+    /// Running devices continue this long after an opening ends.
+    pub(crate) grace: Duration,
+}
+
+/// Whether a node takes new devices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum NodeState {
+    /// New devices may start.
+    Open,
+    /// The opening ends within the close margin: no new devices, running
+    /// ones continue.
+    Closing,
+    /// No new devices; running ones end at `leases_end_at`.
+    Closed,
 }
 
 /// Who decides whether a node is open right now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Control {
-    /// No override: the node is open.
+    /// No schedule and no override: the node is open.
     Default,
+    /// The schedule file.
+    Schedule,
     /// The owner opened or closed it for a while.
     Manual,
-    /// Someone marked it ineligible or draining in Nomad directly.
+    /// Someone drained it or marked it ineligible in Nomad directly.
     Nomad,
+}
+
+/// A node's state at one moment, from its hours and override alone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Timing {
+    pub(crate) state: NodeState,
+    pub(crate) control: Control,
+    pub(crate) closed_reason: Option<String>,
+    /// While open or closing: when the opening ends, if in sight.
+    pub(crate) closes_at: Option<Timestamp>,
+    /// While closing or closed: when the node next opens, if in sight.
+    pub(crate) opens_at: Option<Timestamp>,
+    /// When the state changes next, if in sight.
+    pub(crate) next_change_at: Option<Timestamp>,
+    /// While closed: when devices still running there are ended.
+    pub(crate) leases_end_at: Option<Timestamp>,
+    /// Whether the broker sets the node's eligibility in Nomad. Without a
+    /// schedule or an override it leaves eligibility to whoever set it.
+    pub(crate) managed: bool,
+}
+
+fn minus(at: Timestamp, duration: Duration) -> Timestamp {
+    SignedDuration::try_from(duration)
+        .ok()
+        .and_then(|duration| at.checked_sub(duration).ok())
+        .unwrap_or(Timestamp::MIN)
+}
+
+/// Works out a node's state at `now` from its hours (`times`, already
+/// computed around `now`) and its stored override, active or lapsed.
+pub(super) fn timing(
+    hours: Hours,
+    mut times: OpenTimes,
+    stored: Option<&Override>,
+    rules: Rules,
+    now: Timestamp,
+) -> Timing {
+    let active = stored.filter(|o| o.active(now));
+    if let Some(o) = active {
+        times.set(now, o.until, o.open);
+    }
+    let open_now = times.is_open(now);
+    let closes_at = times.closes_after(now);
+    let opens_at = (!open_now).then(|| times.opens_after(now)).flatten();
+    let closing_from = closes_at.map(|at| minus(at, rules.close_margin));
+    let state = match closing_from {
+        _ if !open_now => NodeState::Closed,
+        Some(from) if now >= from => NodeState::Closing,
+        _ => NodeState::Open,
+    };
+    let control = match (active, hours) {
+        (Some(_), _) => Control::Manual,
+        (None, Hours::Scheduled | Hours::Unlisted) => Control::Schedule,
+        (None, Hours::Unscheduled) => Control::Default,
+    };
+
+    let opens_after_closing = || times.opens_after(now);
+    let (next_change_at, opens_at) = match state {
+        NodeState::Open => (closing_from, None),
+        NodeState::Closing => (closes_at, opens_after_closing()),
+        NodeState::Closed => (opens_at, opens_at),
+    };
+
+    let leases_end_at = match (state, active) {
+        (NodeState::Closed, Some(o)) => o.evict_at,
+        (NodeState::Closed, None) => {
+            // The node closed when its last opening ended or when an
+            // override that kept it open lapsed, whichever was later.
+            let lapsed = stored.and_then(|o| o.until).filter(|until| *until <= now);
+            let since = times.closed_since(now).max(lapsed);
+            // Closed for longer than the schedule looks back: no lease has a
+            // right to run there.
+            Some(since.map_or(now, |since| add(since, rules.grace)))
+        }
+        _ => None,
+    };
+
+    let closed_reason = match state {
+        NodeState::Open => None,
+        NodeState::Closing => {
+            let by_owner = active.is_some_and(|o| o.open && o.until == closes_at);
+            let at = closes_at.map(|at| at.to_string()).unwrap_or_default();
+            Some(if by_owner {
+                format!("closing: the owner's opening ends at {at}; no new devices start")
+            } else {
+                format!("closing: its schedule window ends at {at}; no new devices start")
+            })
+        }
+        NodeState::Closed => Some(match (active, hours) {
+            (Some(o), _) if o.reason.is_empty() => "closed by the owner".to_owned(),
+            (Some(o), _) => format!("closed by the owner: {}", o.reason),
+            (None, Hours::Unlisted) => "closed: not in the schedule file".to_owned(),
+            (None, _) => "closed by its schedule".to_owned(),
+        }),
+    };
+
+    Timing {
+        state,
+        control,
+        closed_reason,
+        closes_at: closes_at.filter(|_| state != NodeState::Closed),
+        opens_at,
+        next_change_at,
+        leases_end_at,
+        managed: hours != Hours::Unscheduled || stored.is_some(),
+    }
 }
 
 /// A node's state for agents and the owner.
@@ -111,12 +267,19 @@ pub(super) struct NodeView {
     pub(crate) up: bool,
     /// Whether new devices may start on the node.
     pub(crate) open: bool,
+    pub(crate) state: NodeState,
     pub(crate) control: Control,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) closed_reason: Option<String>,
-    /// When the node next switches between open and closed, if known.
+    /// When the node next switches state, if known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) next_change_at: Option<Timestamp>,
+    /// While open or closing: when the opening ends.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) closes_at: Option<Timestamp>,
+    /// While closing or closed: when the node opens again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) opens_at: Option<Timestamp>,
     /// When leases still running on a closed node are ended.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) leases_end_at: Option<Timestamp>,
@@ -129,17 +292,19 @@ pub(super) struct NodeView {
     /// interfaces.
     #[serde(skip)]
     pub(crate) public_host: Option<String>,
+    /// Nomad's full record of the node, to match templates against.
+    #[serde(skip)]
+    pub(crate) details: Option<Node>,
 }
 
 impl NodeView {
-    /// Combines Nomad's view of a node, its metadata, the broker's override
-    /// and the allocations placed on it.
+    /// Combines Nomad's view of a node, its full record, its timing and the
+    /// allocations placed on it.
     pub(crate) fn from_parts(
         stub: &NodeStub,
-        meta: Option<&BTreeMap<String, String>>,
-        override_: Option<&Override>,
+        details: Option<Node>,
+        timing: Timing,
         allocs: &[AllocStub],
-        now: Timestamp,
     ) -> Self {
         let live: Vec<&AllocStub> = allocs
             .iter()
@@ -157,62 +322,59 @@ impl NodeView {
             .map_or(0, |resources| resources.memory.memory_mb);
         let capacity = total.saturating_sub(reserved);
 
-        let active = override_.filter(|o| o.active(now));
-        let (open, control, closed_reason, next_change_at, leases_end_at) = match active {
-            Some(o) if o.open => (true, Control::Manual, None, o.until, None),
-            Some(o) => (
-                false,
-                Control::Manual,
-                Some(if o.reason.is_empty() {
-                    "closed by the owner".to_owned()
-                } else {
-                    format!("closed by the owner: {}", o.reason)
-                }),
-                o.until,
-                o.evict_at,
-            ),
-            None if stub.drain => (
-                false,
-                Control::Nomad,
-                Some("draining in Nomad".to_owned()),
-                None,
-                None,
-            ),
-            None if stub.scheduling_eligibility == "ineligible" => (
-                false,
-                Control::Nomad,
-                Some("marked ineligible in Nomad".to_owned()),
-                None,
-                None,
-            ),
-            None => (true, Control::Default, None, None, None),
+        // Nomad-side closes the broker does not manage win over its timing.
+        let nomad_closed = if stub.drain {
+            Some("draining in Nomad")
+        } else if !timing.managed && stub.scheduling_eligibility == "ineligible" {
+            Some("marked ineligible in Nomad")
+        } else {
+            None
+        };
+        let timing = match nomad_closed {
+            Some(reason) => Timing {
+                state: NodeState::Closed,
+                control: Control::Nomad,
+                closed_reason: Some(reason.to_owned()),
+                closes_at: None,
+                opens_at: None,
+                next_change_at: None,
+                leases_end_at: None,
+                managed: timing.managed,
+            },
+            None => timing,
         };
 
         Self {
             name: stub.name.clone(),
             status: stub.status.clone(),
             up: stub.status == "ready",
-            open,
-            control,
-            closed_reason,
-            next_change_at,
-            leases_end_at,
+            open: timing.state == NodeState::Open,
+            state: timing.state,
+            control: timing.control,
+            closed_reason: timing.closed_reason,
+            next_change_at: timing.next_change_at,
+            closes_at: timing.closes_at,
+            opens_at: timing.opens_at,
+            leases_end_at: timing.leases_end_at,
             memory_total_mb: capacity,
             memory_free_mb: capacity.saturating_sub(used),
             devices: live.len(),
-            public_host: meta
+            public_host: details
+                .as_ref()
+                .and_then(|node| node.meta.as_ref())
                 .and_then(|meta| meta.get("farm_address"))
                 .filter(|host| !host.is_empty())
                 .cloned(),
+            details,
         }
     }
 
     /// When the node is expected to accept new devices again, if closed.
     pub(crate) const fn next_open_at(&self) -> Option<Timestamp> {
-        if self.open { None } else { self.next_change_at }
+        if self.open { None } else { self.opens_at }
     }
 
-    /// One line for messages, such as `node-a (closed by the owner: maintenance, until …)`.
+    /// One line for messages, such as `node-a (closed by the owner: maintenance, reopens at …)`.
     pub(crate) fn describe_closed(&self) -> String {
         let reason = self.closed_reason.as_deref().unwrap_or("closed");
         self.next_open_at().map_or_else(
@@ -222,28 +384,29 @@ impl NodeView {
     }
 }
 
-/// What the broker should do about a node's Nomad eligibility, given its
-/// override.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum EligibilityFix {
-    /// Set eligibility to this value.
-    Set(bool),
-    /// The override lapsed: reopen the node and delete the override.
-    Expire,
-    /// Nothing to change.
-    Keep,
+/// What the broker must change in Nomad for a node.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct NodeFix {
+    /// Set the node's eligibility to this.
+    pub(crate) eligible: Option<bool>,
+    /// Delete the stored override: it lapsed and its grace has passed.
+    pub(crate) delete_override: bool,
 }
 
-pub(super) fn eligibility_fix(
+pub(super) fn node_fix(
     stub: &NodeStub,
-    override_: Option<&Override>,
+    timing: &Timing,
+    stored: Option<&Override>,
+    grace: Duration,
     now: Timestamp,
-) -> EligibilityFix {
+) -> NodeFix {
     let eligible = stub.scheduling_eligibility == "eligible";
-    match override_ {
-        Some(o) if !o.active(now) => EligibilityFix::Expire,
-        Some(o) if o.open != eligible => EligibilityFix::Set(o.open),
-        _ => EligibilityFix::Keep,
+    let wanted = timing.state == NodeState::Open;
+    // A draining node is Nomad's business until the drain ends.
+    let manage = timing.managed && !stub.drain;
+    NodeFix {
+        eligible: (manage && wanted != eligible).then_some(wanted),
+        delete_override: stored.is_some_and(|o| !o.active(now) && o.spent(now, grace)),
     }
 }
 
@@ -251,9 +414,35 @@ pub(super) fn eligibility_fix(
 mod tests {
     use super::*;
     use crate::app::nomad::{AllocatedResources, AllocatedTask, Memory, NodeResources};
+    use crate::app::schedule::Schedule;
 
-    fn now() -> Timestamp {
-        "2026-01-01T10:00:00Z".parse().unwrap()
+    fn at(raw: &str) -> Timestamp {
+        format!("2026-01-07T{raw}:00Z").parse().unwrap()
+    }
+
+    fn mins(n: i64) -> SignedDuration {
+        SignedDuration::from_mins(n)
+    }
+
+    /// node-a opens on weekdays from 10:00 to 12:00 UTC; 2026-01-07 is a
+    /// Wednesday. Margin 15 minutes, grace 10.
+    fn schedule() -> Schedule {
+        Schedule::parse(
+            "timezone: UTC\nclose_margin: 15m\ngrace: 10m\nnodes:\n  node-a:\n    windows:\n      - { days: mon-fri, from: \"10:00\", to: \"12:00\" }\n",
+        )
+        .unwrap()
+    }
+
+    fn rules() -> Rules {
+        Rules {
+            close_margin: Duration::from_mins(15),
+            grace: Duration::from_mins(10),
+        }
+    }
+
+    fn scheduled(now: Timestamp, stored: Option<&Override>) -> Timing {
+        let times = schedule().open_times("node-a", now).unwrap();
+        timing(Hours::Scheduled, times, stored, rules(), now)
     }
 
     fn stub() -> NodeStub {
@@ -292,14 +481,250 @@ mod tests {
         }
     }
 
-    fn closed(until: Option<&str>) -> Override {
+    fn manual(open: bool, until: Option<Timestamp>, set_at: Timestamp) -> Override {
         Override {
-            open: false,
-            until: until.map(|u| u.parse().unwrap()),
-            reason: "maintenance".to_owned(),
-            evict_at: None,
-            set_at: now(),
+            open,
+            until,
+            reason: if open {
+                String::new()
+            } else {
+                "maintenance".to_owned()
+            },
+            evict_at: (!open).then(|| set_at + mins(10)),
+            set_at,
         }
+    }
+
+    fn unscheduled(now: Timestamp, stored: Option<&Override>) -> Timing {
+        timing(
+            Hours::Unscheduled,
+            OpenTimes::always(now),
+            stored,
+            Rules::default(),
+            now,
+        )
+    }
+
+    #[test]
+    fn window_opens() {
+        let before = scheduled(at("09:59"), None);
+        assert_eq!(before.state, NodeState::Closed);
+        assert_eq!(before.control, Control::Schedule);
+        assert_eq!(before.next_change_at, Some(at("10:00")));
+        assert_eq!(before.opens_at, Some(at("10:00")));
+        assert_eq!(
+            before.closed_reason.as_deref(),
+            Some("closed by its schedule")
+        );
+
+        let open = scheduled(at("10:00"), None);
+        assert_eq!(open.state, NodeState::Open);
+        assert_eq!(open.closes_at, Some(at("12:00")));
+        assert_eq!(open.next_change_at, Some(at("11:45")), "closing starts");
+        assert_eq!(open.closed_reason, None);
+        assert_eq!(open.leases_end_at, None);
+    }
+
+    #[test]
+    fn close_margin_boundary() {
+        assert_eq!(
+            scheduled(at("11:45") - SignedDuration::from_secs(1), None).state,
+            NodeState::Open
+        );
+        let closing = scheduled(at("11:45"), None);
+        assert_eq!(closing.state, NodeState::Closing, "15 minutes left");
+        assert_eq!(closing.next_change_at, Some(at("12:00")));
+        assert_eq!(closing.closes_at, Some(at("12:00")));
+        assert_eq!(
+            closing.opens_at,
+            Some("2026-01-08T10:00:00Z".parse().unwrap()),
+            "the next window, for queued leases"
+        );
+        assert_eq!(closing.leases_end_at, None, "running leases continue");
+        assert!(
+            closing
+                .closed_reason
+                .unwrap()
+                .contains("schedule window ends")
+        );
+    }
+
+    #[test]
+    fn grace_after_the_window() {
+        let closed = scheduled(at("12:00"), None);
+        assert_eq!(closed.state, NodeState::Closed);
+        assert_eq!(closed.leases_end_at, Some(at("12:10")));
+        // A restarted broker computes the same deadline later on.
+        assert_eq!(
+            scheduled(at("12:07"), None).leases_end_at,
+            Some(at("12:10"))
+        );
+        assert_eq!(
+            scheduled(at("18:00"), None).leases_end_at,
+            Some(at("12:10"))
+        );
+    }
+
+    #[test]
+    fn zero_margin_and_grace() {
+        let times = schedule().open_times("node-a", at("11:59")).unwrap();
+        let open = timing(Hours::Scheduled, times, None, Rules::default(), at("11:59"));
+        assert_eq!(open.state, NodeState::Open);
+        assert_eq!(open.next_change_at, Some(at("12:00")));
+        let times = schedule().open_times("node-a", at("12:00")).unwrap();
+        let closed = timing(Hours::Scheduled, times, None, Rules::default(), at("12:00"));
+        assert_eq!(closed.leases_end_at, Some(at("12:00")));
+    }
+
+    #[test]
+    fn manual_pause_beats_the_window_and_lapses() {
+        let pause = manual(false, Some(at("11:00")), at("10:30"));
+        let paused = scheduled(at("10:30"), Some(&pause));
+        assert_eq!(paused.state, NodeState::Closed);
+        assert_eq!(paused.control, Control::Manual);
+        assert_eq!(paused.opens_at, Some(at("11:00")));
+        assert_eq!(paused.next_change_at, Some(at("11:00")));
+        assert_eq!(paused.leases_end_at, Some(at("10:40")));
+        assert!(paused.closed_reason.unwrap().contains("maintenance"));
+
+        let back = scheduled(at("11:00"), Some(&pause));
+        assert_eq!(back.state, NodeState::Open);
+        assert_eq!(back.control, Control::Schedule);
+    }
+
+    #[test]
+    fn manual_open_beats_the_schedule_and_lapses_with_grace() {
+        let open = manual(true, Some(at("14:00")), at("12:30"));
+        let opened = scheduled(at("12:30"), Some(&open));
+        assert_eq!(opened.state, NodeState::Open);
+        assert_eq!(opened.control, Control::Manual);
+        assert_eq!(opened.closes_at, Some(at("14:00")));
+        assert_eq!(opened.next_change_at, Some(at("13:45")));
+
+        let closing = scheduled(at("13:50"), Some(&open));
+        assert_eq!(closing.state, NodeState::Closing);
+        assert!(closing.closed_reason.unwrap().contains("owner's opening"));
+
+        // Lapsed: back to the schedule, which is closed. Leases get the
+        // grace from the end of the opening, not from the window's end.
+        let lapsed = scheduled(at("14:05"), Some(&open));
+        assert_eq!(lapsed.state, NodeState::Closed);
+        assert_eq!(lapsed.control, Control::Schedule);
+        assert_eq!(lapsed.leases_end_at, Some(at("14:10")));
+    }
+
+    #[test]
+    fn manual_open_joins_the_next_window() {
+        let open = manual(true, Some(at("10:00")), at("09:00"));
+        let opened = scheduled(at("09:00"), Some(&open));
+        assert_eq!(opened.state, NodeState::Open);
+        assert_eq!(opened.closes_at, Some(at("12:00")));
+    }
+
+    #[test]
+    fn lapsed_override_is_kept_through_its_grace() {
+        let open = manual(true, Some(at("14:00")), at("12:30"));
+        let lapsed_timing = scheduled(at("14:05"), Some(&open));
+        let fix = node_fix(
+            &stub(),
+            &lapsed_timing,
+            Some(&open),
+            Duration::from_mins(10),
+            at("14:05"),
+        );
+        assert_eq!(fix.eligible, Some(false));
+        assert!(!fix.delete_override);
+        let fix = node_fix(
+            &stub(),
+            &lapsed_timing,
+            Some(&open),
+            Duration::from_mins(10),
+            at("14:10"),
+        );
+        assert!(fix.delete_override);
+    }
+
+    #[test]
+    fn unlisted_nodes_are_closed() {
+        let now = at("10:30");
+        let closed = timing(Hours::Unlisted, OpenTimes::never(now), None, rules(), now);
+        assert_eq!(closed.state, NodeState::Closed);
+        assert_eq!(closed.control, Control::Schedule);
+        assert_eq!(closed.opens_at, None);
+        assert_eq!(closed.leases_end_at, Some(now), "nothing may run there");
+        assert!(
+            closed
+                .closed_reason
+                .unwrap()
+                .contains("not in the schedule")
+        );
+        assert!(closed.managed);
+    }
+
+    #[test]
+    fn without_a_schedule_nodes_are_open_and_left_alone() {
+        let open = unscheduled(at("03:00"), None);
+        assert_eq!(open.state, NodeState::Open);
+        assert_eq!(open.control, Control::Default);
+        assert_eq!(open.next_change_at, None);
+        assert!(!open.managed);
+
+        let ineligible = NodeStub {
+            scheduling_eligibility: "ineligible".to_owned(),
+            ..stub()
+        };
+        let view = NodeView::from_parts(&ineligible, None, open.clone(), &[]);
+        assert!(!view.open);
+        assert_eq!(view.control, Control::Nomad);
+        assert_eq!(
+            node_fix(&ineligible, &open, None, Duration::ZERO, at("03:00")).eligible,
+            None
+        );
+    }
+
+    #[test]
+    fn manual_close_without_a_schedule() {
+        let close = manual(false, Some(at("12:00")), at("10:00"));
+        let closed = unscheduled(at("10:00"), Some(&close));
+        assert_eq!(closed.state, NodeState::Closed);
+        assert_eq!(closed.opens_at, Some(at("12:00")));
+        assert!(closed.managed);
+        assert_eq!(
+            node_fix(&stub(), &closed, Some(&close), Duration::ZERO, at("10:00")).eligible,
+            Some(false)
+        );
+        let lapsed = unscheduled(at("12:00"), Some(&close));
+        assert_eq!(lapsed.state, NodeState::Open);
+        let ineligible = NodeStub {
+            scheduling_eligibility: "ineligible".to_owned(),
+            ..stub()
+        };
+        let fix = node_fix(
+            &ineligible,
+            &lapsed,
+            Some(&close),
+            Duration::ZERO,
+            at("12:00"),
+        );
+        assert_eq!(fix.eligible, Some(true));
+        assert!(fix.delete_override);
+    }
+
+    #[test]
+    fn draining_wins_and_is_left_to_nomad() {
+        let draining = NodeStub {
+            drain: true,
+            scheduling_eligibility: "ineligible".to_owned(),
+            ..stub()
+        };
+        let timing = scheduled(at("10:30"), None);
+        assert_eq!(
+            node_fix(&draining, &timing, None, Duration::ZERO, at("10:30")).eligible,
+            None
+        );
+        let view = NodeView::from_parts(&draining, None, timing, &[]);
+        assert_eq!(view.control, Control::Nomad);
+        assert!(!view.open);
     }
 
     #[test]
@@ -309,73 +734,30 @@ mod tests {
             alloc("complete", 3000),
             alloc("pending", 500),
         ];
-        let view = NodeView::from_parts(&stub(), None, None, &allocs, now());
+        let view = NodeView::from_parts(&stub(), None, unscheduled(at("10:00"), None), &allocs);
         assert!(view.up && view.open);
-        assert_eq!(view.control, Control::Default);
         assert_eq!(view.memory_total_mb, 7000);
         assert_eq!(view.memory_free_mb, 4500);
         assert_eq!(view.devices, 2);
     }
 
     #[test]
-    fn manual_close_until_a_time() {
-        let o = closed(Some("2026-01-01T12:00:00Z"));
-        let view = NodeView::from_parts(&stub(), None, Some(&o), &[], now());
-        assert!(!view.open);
-        assert_eq!(view.control, Control::Manual);
-        assert_eq!(view.next_open_at(), o.until);
-        assert!(view.describe_closed().contains("maintenance"));
-    }
-
-    #[test]
-    fn lapsed_override_is_ignored_and_expired() {
-        let o = closed(Some("2026-01-01T09:00:00Z"));
-        let view = NodeView::from_parts(&stub(), None, Some(&o), &[], now());
-        assert!(view.open);
+    fn closed_view_describes_itself() {
+        let view = NodeView::from_parts(&stub(), None, scheduled(at("12:30"), None), &[]);
         assert_eq!(
-            eligibility_fix(&stub(), Some(&o), now()),
-            EligibilityFix::Expire
+            view.next_open_at(),
+            Some("2026-01-08T10:00:00Z".parse().unwrap())
         );
-    }
-
-    #[test]
-    fn override_drives_eligibility() {
-        let o = closed(None);
-        assert_eq!(
-            eligibility_fix(&stub(), Some(&o), now()),
-            EligibilityFix::Set(false)
+        let line = view.describe_closed();
+        assert!(
+            line.contains("closed by its schedule") && line.contains("reopens at"),
+            "{line}"
         );
-        let ineligible = NodeStub {
-            scheduling_eligibility: "ineligible".to_owned(),
-            ..stub()
-        };
-        assert_eq!(
-            eligibility_fix(&ineligible, Some(&o), now()),
-            EligibilityFix::Keep
-        );
-        assert_eq!(
-            eligibility_fix(&ineligible, None, now()),
-            EligibilityFix::Keep
-        );
-    }
-
-    #[test]
-    fn nomad_side_ineligibility_is_reported() {
-        let ineligible = NodeStub {
-            scheduling_eligibility: "ineligible".to_owned(),
-            ..stub()
-        };
-        let view = NodeView::from_parts(&ineligible, None, None, &[], now());
-        assert!(!view.open);
-        assert_eq!(view.control, Control::Nomad);
     }
 
     #[test]
     fn override_round_trips_through_variable_items() {
-        let o = Override {
-            evict_at: Some("2026-01-01T10:10:00Z".parse().unwrap()),
-            ..closed(Some("2026-01-01T12:00:00Z"))
-        };
+        let o = manual(false, Some(at("12:00")), at("10:00"));
         assert_eq!(Override::from_items(&o.to_items()), Some(o));
     }
 
@@ -394,14 +776,18 @@ mod tests {
             status: "down".to_owned(),
             ..stub()
         };
-        assert!(!NodeView::from_parts(&down, None, None, &[], now()).up);
+        assert!(!NodeView::from_parts(&down, None, unscheduled(at("10:00"), None), &[]).up);
     }
 
     #[test]
     fn public_host_comes_from_meta() {
         let mut meta = BTreeMap::new();
         meta.insert("farm_address".to_owned(), "192.0.2.10".to_owned());
-        let view = NodeView::from_parts(&stub(), Some(&meta), None, &[], now());
+        let node = Node {
+            meta: Some(meta),
+            ..Node::default()
+        };
+        let view = NodeView::from_parts(&stub(), Some(node), unscheduled(at("10:00"), None), &[]);
         assert_eq!(view.public_host.as_deref(), Some("192.0.2.10"));
     }
 }

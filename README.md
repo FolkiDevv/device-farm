@@ -5,7 +5,8 @@ macOS devices through an MCP server, test their changes on them and hand them ba
 as Nomad jobs on a few machines, each open to the farm on its own schedule.
 
 Status: the broker and its MCP server work against Nomad, with an Android emulator template and
-a fake device for tests. Node schedules and the `farm` CLI are not written yet.
+a fake device for tests. Nodes open and close on a weekly schedule, and the owner overrides it
+with the `farm` CLI.
 
 ## How it works
 
@@ -28,9 +29,11 @@ only the broker talks to Nomad.
   on the total. The broker stops the job when the term runs out.
 - **Devices are disposable.** Device jobs never restart and never move. A device whose node goes
   away ends its lease as `lost`, and the broker stops the job so that it does not come back.
-- **Nodes can be closed.** The owner closes a node for a time or until a moment, with a reason;
-  the broker marks it ineligible in Nomad, lets running leases finish a grace period, and
-  reopens it when the time is up. Agents see closed nodes and their reasons in `farm_status`.
+- **Nodes open on a schedule.** Each node has weekly windows ([Node schedules](#node-schedules));
+  outside them the broker marks it ineligible in Nomad, so no device starts there, and stops
+  leases still running once a grace period has passed. The owner overrides the schedule for a
+  while with `farm node pause` and `farm node open`. Agents see each node's state, what decides
+  it and when it changes in `farm_status`.
 
 ## Running the broker
 
@@ -55,17 +58,22 @@ secrets.
 | `FARM_LEASE_MAX_TOTAL`    | `2h`                       | Cap on a lease's whole life from readiness, renewals included.                       |
 | `FARM_QUEUE_WAIT_DEFAULT` | `15m`                      | How long a lease waits for a node when the agent names no limit.                     |
 | `FARM_QUEUE_WAIT_MAX`     | `2h`                       | Longest wait an agent may ask for.                                                   |
+| `FARM_SCHEDULE_FILE`      | none                       | Node schedule file ([Node schedules](#node-schedules)). Without it every node is open. |
 | `FARM_CLOSE_GRACE`        | `10m`                      | How long running leases continue on a node the owner closes.                         |
 | `FARM_RECONCILE_INTERVAL` | `2s`                       | How often the broker reads the cluster state.                                        |
 | `FARM_LOG`                | `info`                     | Log filter (`tracing` syntax). `FARM_LOG_FORMAT=json` for JSON logs.                 |
 
 Durations take forms such as `90s`, `30m`, `1h 30m` or ISO 8601 (`PT2H`).
 
+The image carries the system time zone database (`tzdata`) for schedules; rebuilding the image
+picks up its updates.
 The broker registers every template at start and retries while Nomad is unreachable. Its Nomad
 token needs, in the broker's namespace: `list-jobs`, `read-job`, `parse-job`, `submit-job`,
 `dispatch-job`, `alloc-exec` (exec readiness checks; `alloc-node-exec` for `raw_exec` tasks),
 and read, write, list and destroy on variables under `farm/*`; plus `node` write, to open and
-close nodes.
+close nodes. With a schedule the broker owns every node's eligibility: it flips it
+back on its next pass when someone changes it in Nomad by hand, so pause nodes with `farm`
+instead. Draining a node in Nomad still wins until the drain ends.
 
 `GET /healthz` answers 200 while the reconcile loop runs, 503 when it has stalled. Whether the
 broker reaches Nomad is `nomad_reachable` in `farm_status`.
@@ -84,18 +92,108 @@ the agents' network: a firewall, a VPN or a private interface, with `farm_addres
 network. The broker serves plain HTTP; put it behind a TLS-terminating proxy or on such a
 network, since bearer tokens travel with every request.
 
+## Node schedules
+
+Nodes are personal machines that the farm may use only at certain hours. `FARM_SCHEDULE_FILE`
+names a YAML file with those hours; the broker reads it at startup and refuses to start, naming
+the file, node and window, when it is invalid. Changing the schedule means editing the file and
+restarting the broker. `schedule.example.yaml` is a complete example; the real file belongs with
+the deployment (`schedule.yaml` is gitignored).
+
+```yaml
+timezone: Europe/Berlin # IANA name; window times are wall-clock times there
+close_margin: 15m       # new leases stop this long before a window ends
+grace: 10m              # running leases continue this long after it ends
+nodes:
+  node-a:
+    windows:
+      - { days: mon-sun, from: "00:00", to: "24:00" } # round the clock
+  node-b:
+    windows:
+      - { days: mon-thu, from: "20:30", to: "07:30" } # through midnight
+      - { days: "fri-sun", from: "00:00", to: "24:00" }
+  node-c:
+    windows: [] # never open by schedule
+```
+
+- All four top-level keys are required; unknown keys are errors.
+- `days` takes `mon` … `sun` (or full names), ranges (`mon-fri`, and `fri-mon` wraps past
+  Sunday) and comma-separated lists (`mon,wed-fri`). A window belongs to the day it starts on.
+- `from` and `to` are `HH:MM` or `HH:MM:SS`. When `to` is not after `from`, the window runs
+  through midnight into the next day. `to: "24:00"` is the end of the day, so `00:00`–`24:00`
+  is a whole day; equal `from` and `to` are rejected.
+- Windows that touch or overlap join into one opening: `mon-sun 00:00-24:00` never closes, and
+  a night window ending at `07:30` followed by a day window starting at `07:30` has no gap.
+- Daylight saving changes follow the usual rule: a time skipped by a gap moves forward by the
+  gap's length (`02:30` becomes `03:30` on the spring change), and a time that occurs twice
+  means its first occurrence.
+- **Every node the farm should use must be listed.** A node that Nomad knows but the file
+  leaves out stays closed, with the reason "not in the schedule file", and the broker warns
+  about it at startup; names in the file that Nomad does not know are warned about too. A
+  client that joins the cluster unannounced is someone's machine and gets no devices until the
+  owner lists it.
+
+Without a schedule file every node is open, as before schedules existed; only manual closes
+and Nomad-side drains close a node.
+
+### What happens at the edges of a window
+
+The broker checks every node on each reconcile pass (`FARM_RECONCILE_INTERVAL`, 2 s by
+default), so switches happen within seconds of the boundary. A node is in one of three states:
+
+| State     | When                                                           | New leases | Running leases                      |
+| --------- | -------------------------------------------------------------- | ---------- | ----------------------------------- |
+| `open`    | inside a window, more than `close_margin` before its end        | start      | run                                 |
+| `closing` | inside a window, less than `close_margin` before its end        | wait       | run                                 |
+| `closed`  | outside every window                                           | wait       | end `grace` after the window ended  |
+
+- **The window opens**: the node becomes eligible and leases waiting for it start.
+- **`close_margin` before the end**: the node becomes ineligible; leases on it keep running.
+- **The window ends**: leases on the node show `reason: node_closed`, `ends_at` (the end of
+  the grace) and `next_open_at`, and their message says the node is closed by its schedule.
+- **`grace` after the end**: the broker stops them; they end as `node_closed`, again with the
+  next opening.
+
+A lease waiting in the queue names the nearest opening of a node that can run its device
+(`next_open_at`), judged from the template's datacenters, node pool, drivers and constraints.
+
+### Manual overrides
+
+The owner overrides a node's schedule for a limited time with the `farm` CLI (or the owner API
+below). A manual command always beats the schedule; when it runs out, the node follows its
+schedule again.
+
+- `farm node pause` closes the node now: no new leases, and running ones end after the grace
+  (`FARM_CLOSE_GRACE` unless the command gives `--grace`; `--keep-leases` leaves them alone).
+- `farm node open` opens it outside the schedule until a time. If the schedule is closed then,
+  the node closes as at the end of a window: `close_margin` before, `grace` after, counted from
+  the end of the opening. An opening that runs into a window joins it.
+- `farm node resume` drops a command early. Ending an opening this way counts as its end: leases
+  on a node the schedule keeps closed get the grace from that moment.
+
+A command lives in a Nomad variable under `farm/nodes/`, and everything else follows from the
+schedule and the clock. A broker restart at any moment therefore loses no command and stops no
+lease early: after a restart mid-window, leases keep running; after a restart during a grace,
+the deadline is still the window's end (or the command's end) plus the grace.
+
 ## MCP server
 
 `POST /mcp`, streamable HTTP, with `Authorization: Bearer <agent token>`. Tools:
 
 | Tool             | What it does                                                                                    |
 | ---------------- | ----------------------------------------------------------------------------------------------- |
-| `farm_status`    | Device types on offer, nodes (up, open or closed and why, until when), lease counts.           |
+| `farm_status`    | Device types on offer, nodes and lease counts (see below).                                      |
 | `lease_device`   | Starts a lease for a device type and returns its lease id at once, without waiting for boot.    |
 | `get_lease`      | A lease's state, why it waits, and endpoints once ready. Can wait for a change, up to 60 s.      |
 | `renew_lease`    | Extends a ready lease, within the cap on its total life.                                        |
 | `release_device` | Ends a lease and stops its device.                                                              |
 | `list_leases`    | Leases, newest first, optionally of one holder and including ended ones.                        |
+
+Each node in `farm_status` has `up` (connected to Nomad), `state` (`open`, `closing` or
+`closed`; `open` is true only for `open`), `control` (what decides it: `schedule`, `manual`,
+`default` without a schedule, or `nomad` for a drain or a hand-set eligibility), `closed_reason`,
+`next_change_at` (the next state change), `closes_at` and `opens_at`, `leases_end_at` while
+closed, free memory and running devices.
 
 Agents pass a `holder` label (such as their task name) when leasing, to find their leases
 later. A lease's `state` is `queued`, `starting`, `ready` or `ended`; its `reason` says why:
@@ -104,22 +202,62 @@ later. A lease's `state` is `queued`, `starting`, `ready` or `ended`; its `reaso
 | ---------- | --------------------------------------------------------------------------------------------------------- |
 | `queued`   | `scheduling`, `no_capacity`, `node_closed` (with `next_open_at`), `node_down`, `no_matching_node`          |
 | `starting` | `booting`                                                                                                 |
-| `ended`    | `released`, `expired`, `queue_timeout`, `boot_timeout`, `boot_failed`, `lost`, `exited`, `node_closed`, `stopped_by_owner`, `stopped` |
+| `ready`    | none, or `node_closed` when its node has closed: it ends at `ends_at`; `next_open_at` says when the node reopens |
+| `ended`    | `released`, `expired`, `queue_timeout`, `boot_timeout`, `boot_failed`, `lost`, `exited`, `node_closed` (with `next_open_at`), `stopped_by_owner`, `stopped` |
 
 ## Owner API
 
-Under `/api`, with `Authorization: Bearer <owner token>`; the agent token gets 403.
+Under `/api`, with `Authorization: Bearer <owner token>`; the agent token gets 403. The `farm`
+CLI uses it.
 
 | Request                          | Body                                                       | Effect                                                         |
 | -------------------------------- | ---------------------------------------------------------- | -------------------------------------------------------------- |
 | `GET /api/status`                |                                                            | Same as `farm_status`.                                         |
 | `GET /api/leases`                | query `holder`, `include_ended`                            | Same as `list_leases`.                                         |
 | `POST /api/leases/release`       | `{"lease_id": "..."}`                                      | Ends any lease (`stopped_by_owner`).                           |
-| `POST /api/nodes/{name}/close`   | `{"for": "2h"}` or `{"until": "<RFC 3339>"}`, `reason`, `grace`, `keep_leases` | Closes a node: no new leases; running ones end after the grace, unless `keep_leases`. Without `for`/`until` the node stays closed until opened. |
-| `POST /api/nodes/{name}/open`    | optional `{"for": "1h"}` or `{"until": "..."}`             | Opens a node; with a time, the opening ends then.              |
+| `POST /api/nodes/{name}/close`   | `{"for": "2h"}` or `{"until": "<RFC 3339>"}`, `reason`, `grace`, `keep_leases` | Closes a node: no new leases; running ones end after the grace, unless `keep_leases`. Without `for`/`until` the node stays closed until opened or resumed. |
+| `POST /api/nodes/{name}/open`    | `{"for": "1h"}` or `{"until": "..."}`                      | Opens a node until then. Without a schedule file the time may be left out: the node opens for good. |
+| `POST /api/nodes/{name}/resume`  |                                                            | Drops the node's override: it follows its schedule again.      |
 
-The state of a closed or opened node lives in Nomad Variables under `farm/nodes/`, so it
-survives broker restarts. A node's eligibility in Nomad follows it.
+Each reply is the farm status after the change.
+
+## The `farm` CLI
+
+`farm` is the owner's tool; agents never get it or the owner token. Install it from a checkout
+with a Rust toolchain (`rust-toolchain.toml` pins the version):
+
+```sh
+cargo install --locked --path crates/farm-cli
+```
+
+It reads the broker's address from `FARM_URL` and the owner token from `FARM_OWNER_TOKEN` (or a
+file named by `FARM_OWNER_TOKEN_FILE`):
+
+```sh
+export FARM_URL=https://farm.example.com
+export FARM_OWNER_TOKEN_FILE=~/.config/farm/owner.token
+
+farm nodes                                  # every node: up, state, who decides, next change
+farm nodes --json                           # the broker's status as JSON
+farm node pause node-b --for 2h             # close now for two hours
+farm node pause node-b --until 18:00 --reason "need the whole machine" --grace 5m
+farm node open node-c --until 23:00         # open outside the schedule until 23:00
+farm node open node-c --for 3h
+farm node resume node-c                     # back to the schedule now
+```
+
+Times are local to the machine running `farm`: `23:00` is the next time the clock shows it,
+`2026-05-01 23:00` a local date and time, or RFC 3339 with an offset. Durations are `30m`, `2h`,
+`1h 30m`. `pause` and `open` need `--for` or `--until`. `farm nodes` prints a table:
+
+```text
+NODE    UP   STATE    BY        NEXT CHANGE                         DEVICES  NOTE
+node-a  yes  open     schedule  -                                   2
+node-b  yes  closing  schedule  Thu 2026-05-07 07:30 (in 12m)       1        closing: its schedule window ends at …
+node-c  no   closed   manual    Thu 2026-05-07 23:00 (in 15h 42m)   0        closed by the owner: need the whole machine
+```
+
+A 401 means the token is wrong; a 403 means it is a valid token but not the owner's.
 
 ## Device templates
 
@@ -172,6 +310,12 @@ cargo test -p farm-broker --test nomad -- --ignored --test-threads=1
 ```
 
 CI runs them with the Nomad version pinned in `.github/workflows/ci.yml`.
+
+The schedule tests write windows a few seconds long around the current time (`HH:MM:SS` in UTC),
+so every transition, the manual overrides and broker restarts mid-window and mid-grace run in
+a few minutes. Everything about time in the broker is a pure function of a given moment
+(`schedule.rs`, `nodes.rs`), so unit tests cover the edge cases (midnight, daylight saving,
+margins, grace, overrides) with fixed clocks.
 
 ## License
 

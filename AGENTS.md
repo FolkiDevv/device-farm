@@ -9,7 +9,8 @@ a particular deployment.
 
 - `crates/farm-broker`: the broker. Leases, deadlines, boot tracking, node schedules, and the
   MCP server embedded in it, served over HTTP.
-- `crates/farm-cli`: the `farm` binary for the owner (`farm node pause`, `farm node open`).
+- `crates/farm-cli`: the `farm` binary for the owner (`farm nodes`, `farm node pause`, `farm node
+  open`, `farm node resume`) and the owner API client the broker's integration tests reuse.
 - `jobs/`: device templates (`*.nomad.hcl`, format in README.md) and `*.vars.example.hcl`
   files; `jobs/testing/` holds the fake device for tests, kept out of the image.
 
