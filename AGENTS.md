@@ -10,6 +10,12 @@ a particular deployment.
 - `crates/farm-broker`: the broker. Leases, deadlines, boot tracking, node schedules, and the
   MCP server embedded in it, served over HTTP.
 - `crates/farm-cli`: the `farm` binary for the owner (`farm node pause`, `farm node open`).
+- `jobs/`: device templates (`*.nomad.hcl`, format in README.md) and `*.vars.example.hcl`
+  files; `jobs/testing/` holds the fake device for tests, kept out of the image.
+
+The broker keeps its modules under `src/app/` with `pub(super)` items: `unreachable_pub` and
+clippy's `redundant_pub_crate` both apply, and this layout satisfies both. Integration tests
+wrap their helpers in a module for the same reason.
 
 ## Language
 
@@ -57,6 +63,7 @@ cargo fmt --all
 taplo fmt
 cargo lint            # clippy, alias in .cargo/config.toml, warnings are errors
 cargo test --workspace --all-targets --all-features --locked
+cargo test -p farm-broker --test nomad --locked -- --ignored --test-threads=1  # needs nomad
 cargo deny check
 gitleaks dir .
 ```

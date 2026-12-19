@@ -1,0 +1,344 @@
+//! HTTP surface: the MCP endpoint for agents, the owner API and a health
+//! check.
+//!
+//! - `POST|GET|DELETE /mcp`: MCP (streamable HTTP). Agent or owner token.
+//! - `/api/...`: owner operations (node control, force release). Owner
+//!   token only; the agent token gets 403.
+//! - `GET /healthz`: no token.
+
+use std::sync::Arc;
+
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use jiff::Timestamp;
+use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
+use serde::Deserialize;
+use serde_json::json;
+use tokio_util::sync::CancellationToken;
+
+use crate::app::broker::{Broker, BrokerError, CloseRequest, parse_until};
+use crate::app::duration::parse_duration;
+use crate::app::lease::Reason;
+use crate::app::mcp::FarmMcp;
+
+/// Who a request comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Role {
+    Agent,
+    Owner,
+}
+
+#[derive(Debug)]
+struct Tokens {
+    agent: String,
+    owner: String,
+}
+
+/// Compares two secrets in time independent of where they differ.
+fn same_secret(given: &str, expected: &str) -> bool {
+    let (given, expected) = (given.as_bytes(), expected.as_bytes());
+    if given.len() != expected.len() {
+        return false;
+    }
+    given
+        .iter()
+        .zip(expected)
+        .fold(0_u8, |acc, (a, b)| acc | (a ^ b))
+        == 0
+}
+
+fn role(headers: &HeaderMap, tokens: &Tokens) -> Option<Role> {
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let token = value
+        .strip_prefix("Bearer ")
+        .or_else(|| value.strip_prefix("bearer "))?
+        .trim();
+    // Check both so timing does not reveal which one matched.
+    let owner = same_secret(token, &tokens.owner);
+    let agent = same_secret(token, &tokens.agent);
+    if owner {
+        Some(Role::Owner)
+    } else if agent {
+        Some(Role::Agent)
+    } else {
+        None
+    }
+}
+
+fn unauthorized() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        [(header::WWW_AUTHENTICATE, "Bearer")],
+        Json(json!({ "error": "missing or invalid bearer token" })),
+    )
+        .into_response()
+}
+
+async fn require_agent_or_owner(
+    State(tokens): State<Arc<Tokens>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    match role(request.headers(), &tokens) {
+        Some(_) => next.run(request).await,
+        None => unauthorized(),
+    }
+}
+
+async fn require_owner(
+    State(tokens): State<Arc<Tokens>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    match role(request.headers(), &tokens) {
+        Some(Role::Owner) => next.run(request).await,
+        Some(Role::Agent) => (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "this operation needs the owner token" })),
+        )
+            .into_response(),
+        None => unauthorized(),
+    }
+}
+
+impl IntoResponse for BrokerError {
+    fn into_response(self) -> Response {
+        let status = match self {
+            Self::Invalid(_) => StatusCode::BAD_REQUEST,
+            Self::NotFound(_) => StatusCode::NOT_FOUND,
+            Self::Nomad(_) => StatusCode::BAD_GATEWAY,
+        };
+        (status, Json(json!({ "error": self.to_string() }))).into_response()
+    }
+}
+
+async fn healthz(State(broker): State<Broker>) -> Response {
+    let status = broker.status();
+    let code = if broker.is_alive() {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (
+        code,
+        Json(json!({
+            "reconcile_loop": if broker.is_alive() { "running" } else { "stalled" },
+            "nomad_reachable": status.nomad_reachable,
+            "updated_at": status.updated_at,
+        })),
+    )
+        .into_response()
+}
+
+async fn owner_status(State(broker): State<Broker>) -> Response {
+    Json(broker.status()).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct ListQuery {
+    holder: Option<String>,
+    #[serde(default)]
+    include_ended: bool,
+}
+
+async fn owner_leases(State(broker): State<Broker>, Query(query): Query<ListQuery>) -> Response {
+    Json(broker.list(query.holder.as_deref(), query.include_ended)).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct ReleaseBody {
+    lease_id: String,
+}
+
+async fn owner_release(State(broker): State<Broker>, Json(body): Json<ReleaseBody>) -> Response {
+    match broker.release(&body.lease_id, Reason::StoppedByOwner).await {
+        Ok(lease) => Json(lease).into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
+/// Body of `POST /api/nodes/{name}/close`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct CloseBody {
+    /// Close for this long, such as `2h`.
+    #[serde(rename = "for")]
+    for_: Option<String>,
+    /// Close until this RFC 3339 time.
+    until: Option<String>,
+    reason: Option<String>,
+    /// How long running leases may continue, such as `10m`.
+    grace: Option<String>,
+    /// Keep running leases until their own end.
+    keep_leases: bool,
+}
+
+async fn owner_close(
+    State(broker): State<Broker>,
+    Path(name): Path<String>,
+    body: Option<Json<CloseBody>>,
+) -> Response {
+    let body = body.map(|Json(body)| body).unwrap_or_default();
+    let request = (|| {
+        let until = parse_until(
+            body.for_.as_deref(),
+            body.until.as_deref(),
+            Timestamp::now(),
+        )?;
+        let grace = body
+            .grace
+            .as_deref()
+            .map(parse_duration)
+            .transpose()
+            .map_err(BrokerError::Invalid)?;
+        Ok::<_, BrokerError>(CloseRequest {
+            until,
+            reason: body.reason.unwrap_or_default(),
+            grace,
+            keep_leases: body.keep_leases,
+        })
+    })();
+    let result = match request {
+        Ok(request) => broker.close_node(&name, request).await,
+        Err(error) => Err(error),
+    };
+    match result {
+        Ok(status) => Json(status).into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
+/// Body of `POST /api/nodes/{name}/open`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct OpenBody {
+    #[serde(rename = "for")]
+    for_: Option<String>,
+    until: Option<String>,
+}
+
+async fn owner_open(
+    State(broker): State<Broker>,
+    Path(name): Path<String>,
+    body: Option<Json<OpenBody>>,
+) -> Response {
+    let body = body.map(|Json(body)| body).unwrap_or_default();
+    let result = match parse_until(
+        body.for_.as_deref(),
+        body.until.as_deref(),
+        Timestamp::now(),
+    ) {
+        Ok(until) => broker.open_node(&name, until).await,
+        Err(error) => Err(error),
+    };
+    match result {
+        Ok(status) => Json(status).into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
+/// Builds the broker's HTTP router.
+pub(super) fn router(
+    broker: Broker,
+    agent_token: String,
+    owner_token: String,
+    lease_default: std::time::Duration,
+    allowed_hosts: &[String],
+    shutdown: CancellationToken,
+) -> Router {
+    let tokens = Arc::new(Tokens {
+        agent: agent_token,
+        owner: owner_token,
+    });
+
+    let mut mcp_config = StreamableHttpServerConfig::default().with_cancellation_token(shutdown);
+    mcp_config = if allowed_hosts.is_empty() {
+        mcp_config.disable_allowed_hosts()
+    } else {
+        mcp_config.with_allowed_hosts(allowed_hosts.iter().cloned())
+    };
+    let mcp_broker = broker.clone();
+    let mcp = StreamableHttpService::new(
+        move || Ok(FarmMcp::new(mcp_broker.clone(), lease_default)),
+        Arc::new(LocalSessionManager::default()),
+        mcp_config,
+    );
+
+    let owner = Router::new()
+        .route("/status", get(owner_status))
+        .route("/leases", get(owner_leases))
+        .route("/leases/release", post(owner_release))
+        .route("/nodes/{name}/close", post(owner_close))
+        .route("/nodes/{name}/open", post(owner_open))
+        .route_layer(middleware::from_fn_with_state(
+            Arc::clone(&tokens),
+            require_owner,
+        ));
+
+    let agent = Router::new()
+        .nest_service("/mcp", mcp)
+        .layer(middleware::from_fn_with_state(
+            tokens,
+            require_agent_or_owner,
+        ));
+
+    Router::new()
+        .route("/healthz", get(healthz))
+        .nest("/api", owner)
+        .with_state(broker)
+        .merge(agent)
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::HeaderValue;
+
+    use super::*;
+
+    fn tokens() -> Tokens {
+        Tokens {
+            agent: "agent-token-0123456789abcdef".to_owned(),
+            owner: "owner-token-0123456789abcdef".to_owned(),
+        }
+    }
+
+    fn headers(value: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, HeaderValue::from_str(value).unwrap());
+        headers
+    }
+
+    #[test]
+    fn tells_tokens_apart() {
+        let tokens = tokens();
+        assert_eq!(
+            role(&headers("Bearer agent-token-0123456789abcdef"), &tokens),
+            Some(Role::Agent)
+        );
+        assert_eq!(
+            role(&headers("Bearer owner-token-0123456789abcdef"), &tokens),
+            Some(Role::Owner)
+        );
+        assert_eq!(
+            role(&headers("Bearer agent-token-0123456789abcdeX"), &tokens),
+            None
+        );
+        assert_eq!(
+            role(&headers("agent-token-0123456789abcdef"), &tokens),
+            None
+        );
+        assert_eq!(role(&HeaderMap::new(), &tokens), None);
+    }
+
+    #[test]
+    fn compares_secrets_exactly() {
+        assert!(same_secret("abc", "abc"));
+        assert!(!same_secret("abc", "abd"));
+        assert!(!same_secret("abc", "abcd"));
+    }
+}

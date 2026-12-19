@@ -1,0 +1,11 @@
+/target/
+.git
+.github
+# Real deployment values never enter the image, even by accident.
+.env
+.env.*
+*.local.*
+*.vars.hcl
+*.pem
+*.key
+*.token
