@@ -789,7 +789,7 @@ mod tests {
             client_status: status.to_owned(),
             allocated_resources: Some(AllocatedResources {
                 shared: AllocatedShared {
-                    ports: vec![
+                    ports: Some(vec![
                         AllocatedPort {
                             label: "adb".to_owned(),
                             value: 25555,
@@ -800,7 +800,7 @@ mod tests {
                             value: 25900,
                             host_ip: "192.0.2.10".to_owned(),
                         },
-                    ],
+                    ]),
                 },
                 ..AllocatedResources::default()
             }),
@@ -1049,7 +1049,7 @@ mod tests {
         let mut case = Case::new();
         let mut placed = alloc("running");
         if let Some(resources) = placed.allocated_resources.as_mut() {
-            for port in &mut resources.shared.ports {
+            for port in resources.shared.ports.iter_mut().flatten() {
                 "::1".clone_into(&mut port.host_ip);
             }
         }

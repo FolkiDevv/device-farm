@@ -429,7 +429,8 @@ impl AllocStub {
     pub(crate) fn ports(&self) -> &[AllocatedPort] {
         self.allocated_resources
             .as_ref()
-            .map_or(&[], |resources| resources.shared.ports.as_slice())
+            .and_then(|resources| resources.shared.ports.as_deref())
+            .unwrap_or_default()
     }
 
     /// The most informative failure message among the task events.
@@ -465,7 +466,8 @@ pub(super) struct AllocatedTask {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub(super) struct AllocatedShared {
-    pub(crate) ports: Vec<AllocatedPort>,
+    /// Null in allocations of groups without a network.
+    pub(crate) ports: Option<Vec<AllocatedPort>>,
 }
 
 /// A port allocated on the host.
@@ -605,4 +607,22 @@ pub(super) struct VariableStub {
 pub(super) struct Variable {
     pub(crate) items: BTreeMap<String, String>,
     pub(crate) modify_index: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::AllocStub;
+
+    #[test]
+    fn reads_allocations_without_ports() {
+        // A group without a network: Nomad sends null, not an empty list.
+        let alloc: AllocStub = serde_json::from_value(json!({
+            "ID": "alloc-1",
+            "AllocatedResources": { "Shared": { "DiskMB": 300, "Networks": null, "Ports": null } },
+        }))
+        .unwrap();
+        assert!(alloc.ports().is_empty());
+    }
 }
