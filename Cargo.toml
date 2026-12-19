@@ -39,6 +39,7 @@ tokio-tungstenite = { version = "0.30.0", default-features = false, features = [
   "rustls-tls-native-roots",
 ] }
 tokio-util = "0.7.20"
+tower = { version = "0.5.3", features = ["util"] }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt", "json"] }
 

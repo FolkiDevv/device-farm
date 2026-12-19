@@ -67,16 +67,28 @@ Durations take forms such as `90s`, `30m`, `1h 30m` or ISO 8601 (`PT2H`).
 
 The image carries the system time zone database (`tzdata`) for schedules; rebuilding the image
 picks up its updates.
-The broker registers every template at start and retries while Nomad is unreachable. Its Nomad
-token needs, in the broker's namespace: `list-jobs`, `read-job`, `parse-job`, `submit-job`,
-`dispatch-job`, `alloc-exec` (exec readiness checks; `alloc-node-exec` for `raw_exec` tasks),
-and read, write, list and destroy on variables under `farm/*`; plus `node` write, to open and
-close nodes. With a schedule the broker owns every node's eligibility: it flips it
-back on its next pass when someone changes it in Nomad by hand, so pause nodes with `farm`
-instead. Draining a node in Nomad still wins until the drain ends.
 
-`GET /healthz` answers 200 while the reconcile loop runs, 503 when it has stalled. Whether the
-broker reaches Nomad is `nomad_reachable` in `farm_status`.
+The broker reads its templates and their values first: a file it cannot read stops it at once.
+Then it listens, and registers the templates in Nomad in the background, retrying every 5 s
+while Nomad is unreachable; a template Nomad rejects stops it.
+
+Its Nomad token needs, in the broker's namespace: `list-jobs`, `read-job`, `parse-job`,
+`submit-job`, `dispatch-job`, `alloc-exec` (exec readiness checks; `alloc-node-exec` for
+`raw_exec` tasks), and read, write, list and destroy on variables under `farm/*`; plus `node`
+write, to open and close nodes. With a schedule the broker owns every node's eligibility: it
+flips it back on its next pass when someone changes it in Nomad by hand, so pause nodes with
+`farm` instead. Draining a node in Nomad still wins until the drain ends.
+
+`GET /healthz` needs no token and tells whether the process is alive, so a watchdog does not
+restart a broker that only waits for Nomad:
+
+| Broker                                     | `/healthz`                                                                 | `/mcp` and `/api`                                                                      |
+| ------------------------------------------ | -------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| starting (registering templates in Nomad) | 200, `"state": "starting"`; `nomad_reachable` is `false` once an attempt failed | 503 with `Retry-After: 5`: the broker is starting, and whether Nomad is reachable yet |
+| ready                                      | 200, `"state": "ready"`; 503 when the reconcile loop has stalled          | served                                                                                 |
+| failed to start (the process is exiting)   | 503, `"state": "failed"`                                                   | 503                                                                                    |
+
+Once the broker is ready, whether it reaches Nomad is `nomad_reachable` in `farm_status`.
 
 ### Node addresses
 

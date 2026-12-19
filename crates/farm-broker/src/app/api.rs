@@ -4,7 +4,10 @@
 //! - `POST|GET|DELETE /mcp`: MCP (streamable HTTP). Agent or owner token.
 //! - `/api/...`: owner operations (node control, force release). Owner
 //!   token only; the agent token gets 403.
-//! - `GET /healthz`: no token.
+//! - `GET /healthz`: no token. Answers while the broker is still starting.
+//!
+//! Until the templates are registered in Nomad, [`gate`] answers instead:
+//! 503 with a reason for everything but `/healthz`.
 
 use std::sync::Arc;
 
@@ -18,10 +21,12 @@ use jiff::Timestamp;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
+use tower::ServiceExt as _;
 
-use crate::app::broker::{Broker, BrokerError, CloseRequest, parse_until};
+use crate::app::broker::{Broker, BrokerError, CloseRequest, StartError, parse_until};
 use crate::app::duration::parse_duration;
 use crate::app::lease::Reason;
 use crate::app::mcp::FarmMcp;
@@ -127,6 +132,7 @@ async fn healthz(State(broker): State<Broker>) -> Response {
     (
         code,
         Json(json!({
+            "state": "ready",
             "reconcile_loop": if broker.is_alive() { "running" } else { "stalled" },
             "nomad_reachable": status.nomad_reachable,
             "updated_at": status.updated_at,
@@ -249,6 +255,71 @@ async fn owner_resume(State(broker): State<Broker>, Path(name): Path<String>) ->
     }
 }
 
+/// How far the broker has got with starting.
+#[derive(Clone, Debug)]
+pub(super) enum Phase {
+    /// Registering the templates in Nomad; `nomad_down` once an attempt
+    /// failed because Nomad could not be reached.
+    Starting { nomad_down: bool },
+    /// Serving: everything goes to this router.
+    Ready(Router),
+    /// Startup failed for good; the process is stopping.
+    Failed(StartError),
+}
+
+/// Seconds a client should wait before trying a starting broker again.
+const RETRY_AFTER_SECS: u64 = 5;
+
+/// The router the server listens with from the start. Until the broker is
+/// ready it answers `/healthz` itself (the process is alive) and turns every
+/// other request away with 503, so a watchdog does not restart a broker that
+/// only waits for Nomad.
+pub(super) fn gate(phase: watch::Receiver<Phase>) -> Router {
+    Router::new().fallback(move |request: Request| {
+        let phase = phase.borrow().clone();
+        gated(phase, request)
+    })
+}
+
+async fn gated(phase: Phase, request: Request) -> Response {
+    let healthz = request.uri().path() == "/healthz";
+    match phase {
+        Phase::Ready(router) => match router.oneshot(request).await {
+            Ok(response) => response,
+            Err(never) => match never {},
+        },
+        Phase::Starting { nomad_down } if healthz => Json(json!({
+            "state": "starting",
+            "nomad_reachable": if nomad_down { json!(false) } else { Value::Null },
+        }))
+        .into_response(),
+        Phase::Starting { nomad_down } => {
+            let error = if nomad_down {
+                "The broker is starting: Nomad is not reachable yet. Try again in a few seconds."
+            } else {
+                "The broker is starting: it is registering its templates in Nomad. Try again \
+                 in a few seconds."
+            };
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [(header::RETRY_AFTER, RETRY_AFTER_SECS.to_string())],
+                Json(json!({ "error": error })),
+            )
+                .into_response()
+        }
+        Phase::Failed(_) if healthz => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "state": "failed" })),
+        )
+            .into_response(),
+        Phase::Failed(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "The broker failed to start; its log says why." })),
+        )
+            .into_response(),
+    }
+}
+
 /// Builds the broker's HTTP router.
 pub(super) fn router(
     broker: Broker,
@@ -348,5 +419,56 @@ mod tests {
         assert!(same_secret("abc", "abc"));
         assert!(!same_secret("abc", "abd"));
         assert!(!same_secret("abc", "abcd"));
+    }
+
+    /// Sends one request through the gate: its status, its body and whether
+    /// it carries `Retry-After`.
+    async fn through_gate(phase: Phase, path: &str) -> (StatusCode, Value, bool) {
+        let (_keep, phase) = watch::channel(phase);
+        let request = Request::builder()
+            .method("POST")
+            .uri(path)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = gate(phase).oneshot(request).await.unwrap();
+        let status = response.status();
+        let retry_after = response.headers().contains_key(header::RETRY_AFTER);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&body).unwrap(), retry_after)
+    }
+
+    #[tokio::test]
+    async fn the_gate_answers_health_and_turns_requests_away_until_ready() {
+        let starting = Phase::Starting { nomad_down: true };
+        let (status, body, _) = through_gate(starting.clone(), "/healthz").await;
+        assert_eq!(status, StatusCode::OK, "a starting broker is alive");
+        assert_eq!(body["state"], "starting");
+        assert_eq!(body["nomad_reachable"], false);
+        for path in ["/mcp", "/api/status"] {
+            let (status, body, retry_after) = through_gate(starting.clone(), path).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
+            assert!(retry_after, "{path}");
+            let error = body["error"].as_str().unwrap();
+            assert!(error.contains("Nomad is not reachable"), "{error}");
+        }
+        let (_, body, _) = through_gate(Phase::Starting { nomad_down: false }, "/mcp").await;
+        assert!(
+            body["error"].as_str().unwrap().contains("registering"),
+            "{body}"
+        );
+
+        let failed = Phase::Failed(StartError::Template("bad".to_owned()));
+        let (status, body, _) = through_gate(failed.clone(), "/healthz").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["state"], "failed");
+        let (status, _, _) = through_gate(failed, "/mcp").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+        let ready = Router::new().route("/mcp", post(|| async { Json(json!({ "ok": true })) }));
+        let (status, body, _) = through_gate(Phase::Ready(ready), "/mcp").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["ok"], true);
     }
 }

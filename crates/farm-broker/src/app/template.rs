@@ -509,67 +509,78 @@ fn check_values_dir(vars_dir: &Path) -> Result<(), TemplateError> {
     }
 }
 
-/// Reads every template in `dir`, has Nomad parse it with the variable values
-/// from `vars_dir/<name>.vars.hcl` (when present), validates it and registers
-/// it. Fails on the first bad template: a broker with a broken template
-/// should not start half-configured.
-pub(super) async fn load_and_register(
-    nomad: &Nomad,
+/// A template file and its variable values, read from disk.
+#[derive(Clone, Debug)]
+pub(super) struct Source {
+    file: String,
+    hcl: String,
+    values: String,
+}
+
+/// Reads every template in `dir` with its values from
+/// `vars_dir/<name>.vars.hcl` (when present). Disk errors are final, so this
+/// runs before the broker serves anything.
+pub(super) fn read_sources(
     dir: &Path,
     vars_dir: Option<&Path>,
-) -> Result<Vec<Template>, TemplateError> {
+) -> Result<Vec<Source>, TemplateError> {
     if let Some(vars_dir) = vars_dir {
         check_values_dir(vars_dir)?;
     }
-    let mut templates: Vec<Template> = Vec::new();
+    let mut sources = Vec::new();
     for path in template_files(dir)? {
         let file = path.display().to_string();
-        let io = |source| TemplateError::Io {
+        let hcl = std::fs::read_to_string(&path).map_err(|source| TemplateError::Io {
             file: file.clone(),
             source,
-        };
-        let hcl = std::fs::read_to_string(&path).map_err(io)?;
+        })?;
         let stem = path
             .file_name()
             .and_then(|name| name.to_str())
             .and_then(|name| name.strip_suffix(".nomad.hcl"))
             .unwrap_or_default();
-        let vars = match vars_dir {
+        let values = match vars_dir {
             Some(vars_dir) => read_values(vars_dir, stem)?,
             None => String::new(),
         };
-        let job = nomad
-            .parse_job(&hcl, &vars)
-            .await
-            .map_err(|source| TemplateError::Nomad {
-                file: file.clone(),
-                source,
-            })?;
+        sources.push(Source { file, hcl, values });
+    }
+    if sources.is_empty() {
+        return Err(TemplateError::Invalid {
+            file: dir.display().to_string(),
+            message: "no *.nomad.hcl templates found".to_owned(),
+        });
+    }
+    Ok(sources)
+}
+
+/// Has Nomad parse every template with its values, validates it and
+/// registers it. Fails on the first bad template: a broker with a broken
+/// template should not start half-configured.
+pub(super) async fn register(
+    nomad: &Nomad,
+    sources: &[Source],
+) -> Result<Vec<Template>, TemplateError> {
+    let mut templates: Vec<Template> = Vec::new();
+    for Source { file, hcl, values } in sources {
+        let nomad_error = |source| TemplateError::Nomad {
+            file: file.clone(),
+            source,
+        };
+        let job = nomad.parse_job(hcl, values).await.map_err(nomad_error)?;
         let template = Template::from_job(&job).map_err(|message| TemplateError::Invalid {
             file: file.clone(),
             message,
         })?;
         if templates.iter().any(|known| known.id == template.id) {
             return Err(TemplateError::Invalid {
-                file,
+                file: file.clone(),
                 message: format!("job id {:?} is used by another template", template.id),
             });
         }
-        nomad
-            .register_job(&job)
-            .await
-            .map_err(|source| TemplateError::Nomad {
-                file: file.clone(),
-                source,
-            })?;
+        nomad.register_job(&job).await.map_err(nomad_error)?;
         tracing::info!(template = %template.id, device = %template.device, "registered template");
         templates.push(template);
-    }
-    if templates.is_empty() {
-        return Err(TemplateError::Invalid {
-            file: dir.display().to_string(),
-            message: "no *.nomad.hcl templates found".to_owned(),
-        });
     }
     Ok(templates)
 }

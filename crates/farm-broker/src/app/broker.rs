@@ -7,7 +7,6 @@
 //! schedules and overrides, and keeps a snapshot for listings and status.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
@@ -158,26 +157,38 @@ pub(super) struct Broker {
     inner: Arc<Inner>,
 }
 
-/// What a broker needs to start: Nomad access and its templates.
+/// What a broker needs to start: Nomad access and its templates, read from
+/// disk.
 #[derive(Debug)]
 pub(super) struct Setup {
-    pub(crate) nomad: NomadConfig,
-    pub(crate) templates_dir: PathBuf,
-    pub(crate) template_vars_dir: Option<PathBuf>,
+    pub(crate) nomad: Nomad,
+    pub(crate) templates: Vec<template::Source>,
     pub(crate) schedule: Option<Schedule>,
     pub(crate) settings: Settings,
 }
 
 impl Setup {
-    pub(crate) fn from_config(config: &Config) -> Self {
-        Self {
-            nomad: NomadConfig {
-                address: config.nomad_addr.clone(),
-                token: config.nomad_token.clone(),
-                namespace: config.nomad_namespace.clone(),
-            },
-            templates_dir: config.templates_dir.clone(),
-            template_vars_dir: config.template_vars_dir.clone(),
+    /// Reads the templates and their values.
+    ///
+    /// # Errors
+    ///
+    /// [`StartError::Template`] when a template or values file cannot be read,
+    /// or the Nomad client cannot be built.
+    pub(crate) fn from_config(config: &Config) -> Result<Self, StartError> {
+        let templates =
+            template::read_sources(&config.templates_dir, config.template_vars_dir.as_deref())
+                .map_err(|error| StartError::Template(error.to_string()))?;
+        let nomad = Nomad::new(NomadConfig {
+            address: config.nomad_addr.clone(),
+            token: config.nomad_token.clone(),
+            namespace: config.nomad_namespace.clone(),
+        })
+        .map_err(|error| {
+            StartError::Template(format!("cannot set up the Nomad client: {error}"))
+        })?;
+        Ok(Self {
+            nomad,
+            templates,
             schedule: config.schedule().cloned(),
             settings: Settings {
                 lease_default: config.lease_default,
@@ -188,22 +199,27 @@ impl Setup {
                 close_grace: config.close_grace,
                 reconcile_interval: config.reconcile_interval,
             },
-        }
+        })
     }
 }
 
-/// A startup failure.
-#[derive(Debug, thiserror::Error)]
+/// Why the broker could not start or stopped.
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum StartError {
-    /// A template is invalid: fix the file, retrying will not help.
+    /// A template or its values are invalid: fix the file, retrying will
+    /// not help.
     #[error("{0}")]
     Template(String),
-    /// Nomad could not be reached or refused a request.
+    /// Nomad could not be reached. The broker retries by itself, so this
+    /// only shows in its log.
     #[error("{0}")]
     Nomad(String),
     /// The listen address cannot be bound: fix the configuration.
     #[error("{0}")]
     Listen(String),
+    /// The HTTP server failed while serving.
+    #[error("the HTTP server failed: {0}")]
+    Serve(String),
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -225,29 +241,25 @@ fn lease_record_path(lease_id: &str) -> String {
 
 impl Broker {
     /// Connects to Nomad, registers the templates and returns a broker whose
-    /// reconcile loop is not started yet (see [`Broker::run`]).
-    pub(crate) async fn start(setup: Setup) -> Result<Self, StartError> {
-        let nomad =
-            Nomad::new(setup.nomad).map_err(|error| StartError::Nomad(error.to_string()))?;
-        let templates = template::load_and_register(
-            &nomad,
-            &setup.templates_dir,
-            setup.template_vars_dir.as_deref(),
-        )
-        .await
-        .map_err(|error| match error {
-            template::TemplateError::Nomad { file, source } if source.is_retryable() => {
-                StartError::Nomad(format!("template {file}: {source}"))
-            }
-            other => StartError::Template(other.to_string()),
-        })?;
+    /// reconcile loop is not started yet (see [`Broker::run`]). A
+    /// [`StartError::Nomad`] is worth retrying; other errors are final.
+    pub(crate) async fn start(setup: &Setup) -> Result<Self, StartError> {
+        let nomad = setup.nomad.clone();
+        let templates = template::register(&nomad, &setup.templates)
+            .await
+            .map_err(|error| match error {
+                template::TemplateError::Nomad { file, source } if source.is_retryable() => {
+                    StartError::Nomad(format!("template {file}: {source}"))
+                }
+                other => StartError::Template(other.to_string()),
+            })?;
         let (changed, _) = watch::channel(0);
         let broker = Self {
             inner: Arc::new(Inner {
                 nomad,
-                settings: setup.settings,
+                settings: setup.settings.clone(),
                 templates,
-                schedule: setup.schedule,
+                schedule: setup.schedule.clone(),
                 snapshot: RwLock::new(Snapshot::default()),
                 changed,
                 wake: Notify::new(),

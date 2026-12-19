@@ -527,6 +527,7 @@ plugin "raw_exec" {{
                 })
                 .unwrap();
                 let running = farm_broker::start(config.clone()).await.unwrap();
+                running.ready().await.unwrap();
                 let mcp = connect(running.local_addr()).await;
                 Self {
                     cluster,
@@ -545,8 +546,33 @@ plugin "raw_exec" {{
                     broker.shutdown().await;
                 }
                 let running = farm_broker::start(self.config.clone()).await.unwrap();
+                running.ready().await.unwrap();
                 self.mcp = connect(running.local_addr()).await;
                 self.broker = Some(running);
+            }
+
+            /// Restarts the broker against `nomad_addr` without waiting for it
+            /// to become ready; call [`Farm::reconnect`] once it is.
+            pub(crate) async fn restart_broker_at(&mut self, nomad_addr: &str) {
+                if let Some(broker) = self.broker.take() {
+                    broker.shutdown().await;
+                }
+                self.config.nomad_addr = nomad_addr.parse().unwrap();
+                self.broker = Some(farm_broker::start(self.config.clone()).await.unwrap());
+            }
+
+            /// The values file of template `name`.
+            pub(crate) fn values_file(&self, name: &str) -> PathBuf {
+                self.config
+                    .template_vars_dir
+                    .as_ref()
+                    .unwrap()
+                    .join(format!("{name}.vars.hcl"))
+            }
+
+            /// A fresh MCP client for the current broker.
+            pub(crate) async fn reconnect(&mut self) {
+                self.mcp = connect(self.addr()).await;
             }
 
             /// A `farm` CLI client with `token`.
@@ -802,11 +828,13 @@ plugin "raw_exec" {{
     }
 
     mod tests {
-        use std::time::Duration;
+        use std::time::{Duration, Instant};
 
-        use serde_json::json;
+        use serde_json::{Value, json};
 
-        use super::support::{AGENT_TOKEN, BrokerOptions, ClusterOptions, Farm, answers};
+        use super::support::{
+            AGENT_TOKEN, BrokerOptions, ClusterOptions, Farm, OWNER_TOKEN, answers,
+        };
 
         #[tokio::test]
         #[ignore = "needs a nomad binary; see the module docs"]
@@ -914,6 +942,148 @@ plugin "raw_exec" {{
             }
 
             farm.stop().await;
+        }
+
+        #[tokio::test]
+        #[ignore = "needs a nomad binary; see the module docs"]
+        #[expect(
+            clippy::significant_drop_tightening,
+            reason = "the farm is consumed by `stop` at the end, never dropped early"
+        )]
+        async fn values_nomad_cannot_parse_stop_the_broker() {
+            let mut farm = Farm::start(ClusterOptions::default(), BrokerOptions::default()).await;
+            std::fs::write(farm.values_file("fake-device"), "lifetime = \n").unwrap();
+            let nomad = farm.cluster.address();
+            farm.restart_broker_at(&nomad).await;
+            let mut broker = farm.broker.take().unwrap();
+            let error = tokio::time::timeout(Duration::from_secs(30), broker.ready())
+                .await
+                .expect("a broken values file must not be retried forever")
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("fake-device"), "{error}");
+            let stopped = tokio::time::timeout(Duration::from_secs(10), broker.wait())
+                .await
+                .expect("the server must stop");
+            assert_eq!(stopped.unwrap_err().to_string(), error);
+            farm.stop().await;
+        }
+
+        #[tokio::test]
+        #[ignore = "needs a nomad binary; see the module docs"]
+        #[expect(
+            clippy::significant_drop_tightening,
+            reason = "the farm is consumed by `stop` at the end, never dropped early"
+        )]
+        async fn listens_and_answers_health_before_nomad_does() {
+            let mut farm = Farm::start(ClusterOptions::default(), BrokerOptions::default()).await;
+            // Nomad goes away: the broker restarts against a port nobody
+            // listens on yet.
+            let gap = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = gap.local_addr().unwrap().port();
+            drop(gap);
+            farm.restart_broker_at(&format!("http://127.0.0.1:{port}"))
+                .await;
+            let base = format!("http://{}", farm.addr());
+
+            // Alive and listening, but not ready: health says so, agents
+            // and the owner are told to come back.
+            let health = farm
+                .http
+                .get(format!("{base}/healthz"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(health.status().as_u16(), 200);
+            let health: Value = health.json().await.unwrap();
+            assert_eq!(health["state"], "starting", "{health:#}");
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                let health: Value = farm
+                    .http
+                    .get(format!("{base}/healthz"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                if health["nomad_reachable"] == false {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "{health:#}");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            for (path, token) in [("/mcp", AGENT_TOKEN), ("/api/status", OWNER_TOKEN)] {
+                let response = farm
+                    .http
+                    .post(format!("{base}{path}"))
+                    .bearer_auth(token)
+                    .json(&json!({}))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status().as_u16(), 503, "{path}");
+                assert!(response.headers().contains_key("retry-after"), "{path}");
+                let body: Value = response.json().await.unwrap();
+                let error = body["error"].as_str().unwrap();
+                assert!(
+                    error.contains("starting") && error.contains("Nomad is not reachable"),
+                    "{path}: {error}"
+                );
+            }
+
+            // Nomad answers on that port again: the broker registers its
+            // templates on its next attempt and serves.
+            let nomad = farm.cluster.address();
+            let upstream = nomad.trim_start_matches("http://").to_owned();
+            let proxy = tokio::net::TcpListener::bind(("127.0.0.1", port))
+                .await
+                .unwrap();
+            let forward = tokio::spawn(async move {
+                loop {
+                    let Ok((mut client, _)) = proxy.accept().await else {
+                        return;
+                    };
+                    let upstream = upstream.clone();
+                    tokio::spawn(async move {
+                        if let Ok(mut server) = tokio::net::TcpStream::connect(&upstream).await {
+                            // A reset connection is harmless: the broker retries.
+                            if let Err(error) =
+                                tokio::io::copy_bidirectional(&mut client, &mut server).await
+                            {
+                                eprintln!("nomad proxy: {error}");
+                            }
+                        }
+                    });
+                }
+            });
+            tokio::time::timeout(
+                Duration::from_secs(30),
+                farm.broker.as_ref().unwrap().ready(),
+            )
+            .await
+            .expect("the broker never became ready")
+            .unwrap();
+            let health: Value = farm
+                .http
+                .get(format!("{base}/healthz"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(health["state"], "ready", "{health:#}");
+            farm.reconnect().await;
+            let status = farm.call("farm_status", json!({})).await;
+            assert_eq!(
+                status["device_types"].as_array().unwrap().len(),
+                2,
+                "{status:#}"
+            );
+            farm.stop().await;
+            forward.abort();
         }
 
         #[tokio::test]
@@ -1068,12 +1238,9 @@ plugin "raw_exec" {{
             assert!(renew.contains("ended"), "{renew}");
 
             // The device itself is gone shortly after.
-            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            let deadline = Instant::now() + Duration::from_secs(20);
             while answers(&endpoint) {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "the device kept running"
-                );
+                assert!(Instant::now() < deadline, "the device kept running");
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
             farm.stop().await;
@@ -1142,10 +1309,10 @@ plugin "raw_exec" {{
             // running on the node, is stopped.
             farm.cluster.restart_lossy_client();
             let endpoint = ready["endpoints"][0].clone();
-            let deadline = std::time::Instant::now() + Duration::from_mins(1);
+            let deadline = Instant::now() + Duration::from_mins(1);
             while answers(&endpoint) {
                 assert!(
-                    std::time::Instant::now() < deadline,
+                    Instant::now() < deadline,
                     "the device outlived its lease after the node came back"
                 );
                 tokio::time::sleep(Duration::from_millis(250)).await;
@@ -1225,12 +1392,9 @@ plugin "raw_exec" {{
         async fn leases_of_unknown_templates_are_stopped() {
             let farm = Farm::start(ClusterOptions::default(), BrokerOptions::default()).await;
             let stray = farm.dispatch_stray().await;
-            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            let deadline = Instant::now() + Duration::from_secs(30);
             while !farm.job_stopped(&stray).await {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "the broker left {stray} running"
-                );
+                assert!(Instant::now() < deadline, "the broker left {stray} running");
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
             let leases = farm
@@ -1260,9 +1424,9 @@ plugin "raw_exec" {{
 
             // Wait until Nomad lists the old entry as down next to the new one,
             // and the broker has seen that.
-            let deadline = std::time::Instant::now() + Duration::from_mins(1);
+            let deadline = Instant::now() + Duration::from_mins(1);
             loop {
-                let nodes: serde_json::Value = farm
+                let nodes: Value = farm
                     .http
                     .get(format!("{}/v1/nodes", farm.cluster.address()))
                     .send()
@@ -1281,13 +1445,13 @@ plugin "raw_exec" {{
                 if statuses.contains(&"down") && statuses.contains(&"ready") {
                     break;
                 }
-                assert!(std::time::Instant::now() < deadline, "{statuses:?}");
+                assert!(Instant::now() < deadline, "{statuses:?}");
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
 
             let status = farm.call("farm_status", json!({})).await;
-            let lossy: Vec<&serde_json::Value> = status["nodes"]
+            let lossy: Vec<&Value> = status["nodes"]
                 .as_array()
                 .unwrap()
                 .iter()

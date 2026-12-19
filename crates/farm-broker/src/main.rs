@@ -1,15 +1,12 @@
 //! `farm-broker`: the device farm broker service.
 //!
-//! Configured through environment variables (see the README). Waits for
-//! Nomad at startup, then serves until SIGTERM or Ctrl-C.
-
-use std::time::Duration;
+//! Configured through environment variables (see the README). Listens at
+//! once, registers its templates in Nomad as soon as Nomad answers, then
+//! serves until SIGTERM or Ctrl-C.
 
 use anyhow::Context as _;
-use farm_broker::{Config, StartError};
+use farm_broker::Config;
 use tracing_subscriber::EnvFilter;
-
-const RETRY: Duration = Duration::from_secs(5);
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -26,23 +23,11 @@ async fn main() -> anyhow::Result<()> {
     let config = Config::from_env().context("invalid configuration")?;
     tracing::debug!(?config, "configuration");
 
-    let mut broker = loop {
-        match farm_broker::start(config.clone()).await {
-            Ok(broker) => break broker,
-            Err(StartError::Nomad(error)) => {
-                tracing::warn!(%error, "Nomad is not usable yet; retrying in {}s", RETRY.as_secs());
-                tokio::select! {
-                    () = tokio::time::sleep(RETRY) => {}
-                    () = shutdown_signal() => return Ok(()),
-                }
-            }
-            Err(error) => return Err(error).context("cannot start"),
-        }
-    };
+    let mut broker = farm_broker::start(config).await.context("cannot start")?;
 
     let token = broker.shutdown_token();
     tokio::select! {
-        result = broker.wait() => result.context("server failed")?,
+        result = broker.wait() => result.context("broker stopped")?,
         () = shutdown_signal() => {
             tracing::info!("shutting down");
             token.cancel();
