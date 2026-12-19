@@ -201,6 +201,12 @@ the deadline is still the window's end (or the command's end) plus the grace.
 | `release_device` | Ends a lease and stops its device.                                                              |
 | `list_leases`    | Leases, newest first, optionally of one holder and including ended ones.                        |
 
+`get_lease` with `wait_seconds` holds the call while the lease is `queued` or `starting` and
+answers as soon as it is `ready` or `ended`, or when the wait runs out. On a lease that is already
+`ready` it answers at once: it does not wait for the lease to end, or for a `node_closed`
+reason to appear. A client watching a ready lease should pause between calls; `expires_at`, or
+`ends_at` once its node closes, says when it ends.
+
 Each node in `farm_status` has `up` (connected to Nomad), `state` (`open`, `closing` or
 `closed`; `open` is true only for `open`), `control` (what decides it: `schedule`, `manual`,
 `default` without a schedule, or `nomad` for a drain or a hand-set eligibility), `closed_reason`,

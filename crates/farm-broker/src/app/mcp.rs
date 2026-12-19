@@ -211,7 +211,8 @@ impl FarmMcp {
         description = "Show a lease: state (queued, starting, ready, ended), why it waits or \
         ended (reason, message), and once ready the endpoints to connect to. With \
         wait_seconds (up to 60) the call waits until the lease is ready or ended, so you can \
-        poll in a loop without sleeping yourself."
+        poll in a loop without sleeping yourself. A lease that is already ready answers at \
+        once: wait_seconds does not wait for it to end, so do not loop on it then."
     )]
     async fn get_lease(
         &self,

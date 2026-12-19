@@ -892,6 +892,22 @@ plugin "raw_exec" {{
             assert!(ready["connect"].is_null());
             assert!(endpoint["connect"].as_str().unwrap().starts_with("nc "));
 
+            // Waiting only covers queued and starting leases: a ready one
+            // answers at once.
+            let asked = Instant::now();
+            let again = farm
+                .call(
+                    "get_lease",
+                    json!({ "lease_id": lease_id, "wait_seconds": 30 }),
+                )
+                .await;
+            assert_eq!(again["state"], "ready");
+            assert!(
+                asked.elapsed() < Duration::from_secs(5),
+                "{:?}",
+                asked.elapsed()
+            );
+
             let renewed = farm
                 .call(
                     "renew_lease",
