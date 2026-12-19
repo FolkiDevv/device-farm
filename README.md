@@ -43,7 +43,7 @@ secrets.
 | ------------------------- | -------------------------- | ------------------------------------------------------------------------------------ |
 | `NOMAD_ADDR`              | required                   | Nomad HTTP API, such as `https://192.0.2.10:4646`. With TLS, the broker trusts the system roots; point `SSL_CERT_FILE` at the Nomad CA when it is private. |
 | `NOMAD_TOKEN`             | none                       | Nomad ACL token (see below). Or `NOMAD_TOKEN_FILE`.                                  |
-| `NOMAD_NAMESPACE`         | `default`                  | Namespace for templates, leases and variables.                                       |
+| `NOMAD_NAMESPACE`         | `default`                  | Namespace for templates, leases and variables. One broker per namespace: a broker stops leases of templates it has not loaded. |
 | `FARM_AGENT_TOKEN`        | required                   | Bearer token for agents: MCP only. At least 24 characters. Or `FARM_AGENT_TOKEN_FILE`. |
 | `FARM_OWNER_TOKEN`        | required                   | Bearer token for the owner: MCP and `/api`. Must differ from the agent token. Or `_FILE`. |
 | `FARM_TEMPLATES_DIR`      | `/usr/share/farm-broker/jobs` in the image | Directory with `*.nomad.hcl` templates.                              |
@@ -62,9 +62,10 @@ secrets.
 Durations take forms such as `90s`, `30m`, `1h 30m` or ISO 8601 (`PT2H`).
 
 The broker registers every template at start and retries while Nomad is unreachable. Its Nomad
-token needs, in the broker's namespace: `list-jobs`, `read-job`, `submit-job`, `dispatch-job`,
-`alloc-exec` (exec readiness checks; `alloc-node-exec` for `raw_exec` tasks), and read, write,
-list and destroy on variables under `farm/*`; plus `node` write, to open and close nodes.
+token needs, in the broker's namespace: `list-jobs`, `read-job`, `parse-job`, `submit-job`,
+`dispatch-job`, `alloc-exec` (exec readiness checks; `alloc-node-exec` for `raw_exec` tasks),
+and read, write, list and destroy on variables under `farm/*`; plus `node` write, to open and
+close nodes.
 
 `GET /healthz` answers 200 while the reconcile loop runs, 503 when it has stalled. Whether the
 broker reaches Nomad is `nomad_reachable` in `farm_status`.
@@ -74,6 +75,14 @@ broker reaches Nomad is `nomad_reachable` in `farm_status`.
 Endpoints carry the address Nomad reports for the allocation. A node reached under another
 address (NAT, several interfaces) sets it in its client configuration as node meta
 `farm_address = "device-host.example.com"`; leases on that node then hand out that host.
+
+### Network
+
+The broker's tokens guard only the broker. Device ports (adb, VNC and the like) answer anyone
+who reaches them, without credentials, so the nodes' dynamic ports must be reachable only from
+the agents' network: a firewall, a VPN or a private interface, with `farm_address` on that
+network. The broker serves plain HTTP; put it behind a TLS-terminating proxy or on such a
+network, since bearer tokens travel with every request.
 
 ## MCP server
 
@@ -127,7 +136,7 @@ The job must be:
 - `parameterized`, with `payload` other than `"required"`, accepting the dispatch meta keys
   the broker sets (`farm_holder`, `farm_duration`, `farm_max_total`, `farm_wait_until`) in
   `meta_required` or `meta_optional`, and requiring no other keys;
-- never restarted or moved: `restart { attempts = 0 }` and
+- never restarted or moved: `restart { attempts = 0, mode = "fail" }` and
   `reschedule { attempts = 0, unlimited = false }` on the group.
 
 The farm-specific parts are keys in the job's `meta` block:

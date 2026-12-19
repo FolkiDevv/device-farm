@@ -127,6 +127,7 @@ struct GroupSpec {
 #[serde(rename_all = "PascalCase", default)]
 struct RestartSpec {
     attempts: u64,
+    mode: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -243,9 +244,14 @@ fn check_group(spec: &JobSpec) -> Result<&GroupSpec, String> {
     if group
         .restart_policy
         .as_ref()
-        .is_none_or(|r| r.attempts != 0)
+        .is_none_or(|r| r.attempts != 0 || r.mode != "fail")
     {
-        return Err("the group needs `restart { attempts = 0 }`: devices never restart".to_owned());
+        // In `delay` mode Nomad restarts the task after the interval even
+        // with zero attempts.
+        return Err(
+            "the group needs `restart { attempts = 0, mode = \"fail\" }`: devices never restart"
+                .to_owned(),
+        );
     }
     if group
         .reschedule_policy
@@ -626,6 +632,11 @@ pub(super) mod tests {
             ("/ParameterizedJob", json!(null), "parameterized"),
             ("/TaskGroups/0/Count", json!(2), "count"),
             ("/TaskGroups/0/RestartPolicy/Attempts", json!(2), "restart"),
+            (
+                "/TaskGroups/0/RestartPolicy/Mode",
+                json!("delay"),
+                "restart",
+            ),
             (
                 "/TaskGroups/0/ReschedulePolicy/Unlimited",
                 json!(true),

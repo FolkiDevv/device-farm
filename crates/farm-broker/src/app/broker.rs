@@ -205,6 +205,15 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// A holder label as stored: without control characters, trimmed, at most
+/// [`MAX_HOLDER_LEN`] characters. `None` when nothing is left.
+pub(super) fn holder_label(raw: &str) -> Option<String> {
+    let printable: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let label: String = printable.trim().chars().take(MAX_HOLDER_LEN).collect();
+    let label = label.trim_end();
+    (!label.is_empty()).then(|| label.to_owned())
+}
+
 fn lease_record_path(lease_id: &str) -> String {
     format!("{RECORD_PREFIX}{lease_id}")
 }
@@ -354,15 +363,11 @@ impl Broker {
             .max_wait
             .map_or(settings.queue_wait_default, |wait| wait.max(MIN_QUEUE_WAIT))
             .min(settings.queue_wait_max);
-        let holder: String = request
+        let holder = request
             .holder
             .as_deref()
-            .map(str::trim)
-            .filter(|h| !h.is_empty())
-            .unwrap_or("unnamed")
-            .chars()
-            .take(MAX_HOLDER_LEN)
-            .collect();
+            .and_then(holder_label)
+            .unwrap_or_else(|| "unnamed".to_owned());
 
         let now = Timestamp::now();
         let mut meta = BTreeMap::new();
@@ -587,6 +592,9 @@ impl Broker {
 
     /// Leases from the last reconcile pass, newest first.
     pub(crate) fn list(&self, holder: Option<&str>, include_ended: bool) -> Vec<LeaseView> {
+        // Normalized like the stored label, so the label given to `lease`
+        // finds the lease again.
+        let holder = holder.and_then(holder_label);
         let mut leases: Vec<LeaseView> = self
             .inner
             .snapshot
@@ -595,7 +603,7 @@ impl Broker {
             .leases
             .iter()
             .filter(|lease| include_ended || lease.is_active())
-            .filter(|lease| holder.is_none_or(|holder| lease.holder == holder))
+            .filter(|lease| holder.as_ref().is_none_or(|holder| lease.holder == *holder))
             .cloned()
             .collect();
         leases.sort_by_key(|lease| std::cmp::Reverse(lease.requested_at));
@@ -764,16 +772,20 @@ impl Broker {
         // job in the later job listing, unless the job is really gone.
         let variables = nomad.variables("farm/").await?;
         let allocs = nomad.allocations().await?;
+        // Leases are dispatched jobs of a loaded template. A running lease of
+        // a template that is no longer loaded has nobody to end it: stop it.
         let mut jobs: Vec<JobStub> = Vec::new();
-        for template in &self.inner.templates {
-            let prefix = format!("{}/", template.id);
-            jobs.extend(
-                nomad
-                    .jobs(&prefix)
-                    .await?
-                    .into_iter()
-                    .filter(|job| job.parent_id == template.id),
-            );
+        let mut strays: Vec<String> = Vec::new();
+        for job in nomad.jobs("").await? {
+            if self.template(&job.parent_id).is_some() {
+                jobs.push(job);
+            } else if !job.parent_id.is_empty()
+                && job.meta(META_HOLDER).is_some()
+                && !job.stop
+                && job.status != "dead"
+            {
+                strays.push(job.id);
+            }
         }
 
         let nodes = self.load_nodes(&variables, &allocs, now).await?;
@@ -831,6 +843,12 @@ impl Broker {
                 tracing::warn!(lease = %job.id, %error, "lease action failed");
             }
         }
+        for lease_id in strays {
+            tracing::warn!(lease = %lease_id, "stopping a lease of a template that is no longer loaded");
+            if let Err(error) = nomad.stop_job(&lease_id).await {
+                tracing::warn!(lease = %lease_id, %error, "cannot stop the lease");
+            }
+        }
         Ok(())
     }
 
@@ -845,7 +863,18 @@ impl Broker {
         let nomad = &self.inner.nomad;
         let known: HashSet<&str> = variables.iter().map(|v| v.path.as_str()).collect();
         let mut nodes = Vec::new();
-        for stub in nomad.nodes().await? {
+        // A recreated client keeps its name; while its old, down entry is
+        // still listed, only the ready one stands for the name.
+        let stubs = nomad.nodes().await?;
+        let ready: HashSet<&str> = stubs
+            .iter()
+            .filter(|stub| stub.status == "ready")
+            .map(|stub| stub.name.as_str())
+            .collect();
+        for stub in stubs
+            .iter()
+            .filter(|stub| stub.status == "ready" || !ready.contains(stub.name.as_str()))
+        {
             let path = override_path(&stub.name);
             let manual = if known.contains(path.as_str()) {
                 nomad
@@ -855,7 +884,7 @@ impl Broker {
             } else {
                 None
             };
-            if let Err(error) = self.fix_eligibility(&stub, manual.as_ref(), now).await {
+            if let Err(error) = self.fix_eligibility(stub, manual.as_ref(), now).await {
                 tracing::warn!(node = %stub.name, %error, "cannot apply node override");
             }
             let meta = if stub.status == "ready" {
@@ -864,7 +893,7 @@ impl Broker {
                 None
             };
             nodes.push(NodeView::from_parts(
-                &stub,
+                stub,
                 meta.as_ref(),
                 manual.as_ref().filter(|o| o.active(now)),
                 allocs,
@@ -1048,6 +1077,19 @@ pub(super) fn parse_until(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn holder_labels_match_between_lease_and_list() {
+        let long = format!("  {}  ", "x".repeat(100));
+        let stored = holder_label(&long).unwrap();
+        assert_eq!(stored.chars().count(), MAX_HOLDER_LEN);
+        assert_eq!(holder_label(&stored).as_deref(), Some(stored.as_str()));
+        assert_eq!(
+            holder_label("task\n7\u{1b}[0m").as_deref(),
+            Some("task7[0m")
+        );
+        assert_eq!(holder_label(" \t\n"), None);
+    }
 
     #[test]
     fn parses_owner_end_times() {

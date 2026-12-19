@@ -314,6 +314,25 @@ plugin "raw_exec" {{
                 self.wait_for_nodes(2);
             }
 
+            /// Starts a fresh client under the killed one's name, with its own
+            /// state and so a new node id, the way a rebuilt machine comes back.
+            pub(crate) fn replace_lossy_client(&mut self) {
+                let config = self
+                    .lossy_config
+                    .clone()
+                    .expect("the cluster has no lossy client");
+                let data = self.dir.path().join("lossy-data-2");
+                std::fs::create_dir_all(&data).unwrap();
+                let fresh = self.dir.path().join("lossy-fresh.hcl");
+                let text = std::fs::read_to_string(&config)
+                    .unwrap()
+                    .replace("lossy-data", "lossy-data-2");
+                std::fs::write(&fresh, text).unwrap();
+                self.lossy = Some(spawn_client(&self.dir, &fresh));
+                self.lossy_config = Some(fresh);
+                self.wait_for_nodes(2);
+            }
+
             /// Stops every job so `raw_exec` processes do not outlive the test.
             fn stop_all_jobs(&self) {
                 let Some(jobs) = self.get("/v1/jobs") else {
@@ -497,6 +516,76 @@ plugin "raw_exec" {{
                 }
             }
 
+            /// Dispatches a lease-shaped job from a parameterized job the broker
+            /// has no template for, the way leases of a removed template look.
+            /// Returns the dispatched job id.
+            pub(crate) async fn dispatch_stray(&self) -> String {
+                let nomad = self.cluster.address();
+                let hcl = std::fs::read_to_string(
+                    Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("../../jobs/testing/fake-device.nomad.hcl"),
+                )
+                .unwrap()
+                .replace("job \"fake-device\"", "job \"retired-device\"");
+                let fake = PathBuf::from(env!("CARGO_BIN_EXE_farm-fake-device"));
+                let job: Value = self
+                    .http
+                    .post(format!("{nomad}/v1/jobs/parse"))
+                    .json(&json!({
+                        "JobHCL": hcl,
+                        "Variables": format!("command = \"{}\"\nlifetime = \"3m\"\n", hcl_path(&fake)),
+                        "Canonicalize": true,
+                    }))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                let registered = self
+                    .http
+                    .post(format!("{nomad}/v1/jobs"))
+                    .json(&json!({ "Job": job }))
+                    .send()
+                    .await
+                    .unwrap();
+                assert!(registered.status().is_success(), "{registered:?}");
+                let dispatched: Value = self
+                    .http
+                    .post(format!("{nomad}/v1/job/retired-device/dispatch"))
+                    .json(&json!({ "Meta": {
+                        "farm_holder": "stray",
+                        "farm_duration": "600",
+                        "farm_max_total": "1200",
+                        "farm_wait_until": "2100-01-01T00:00:00Z",
+                    }}))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                dispatched["DispatchedJobID"].as_str().unwrap().to_owned()
+            }
+
+            /// Whether Nomad has the job marked as stopped.
+            pub(crate) async fn job_stopped(&self, id: &str) -> bool {
+                let job: Value = self
+                    .http
+                    .get(format!(
+                        "{}/v1/job/{}",
+                        self.cluster.address(),
+                        id.replace('/', "%2F")
+                    ))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                job["Stop"] == true
+            }
+
             pub(crate) fn addr(&self) -> SocketAddr {
                 self.broker.as_ref().unwrap().local_addr()
             }
@@ -655,6 +744,9 @@ plugin "raw_exec" {{
             assert_eq!(status["nodes"][0]["up"], true);
             assert_eq!(status["nodes"][0]["open"], true);
 
+            // Longer than the stored label: list_leases must still find it.
+            let holder = format!("it-cycle-{}", "x".repeat(90));
+
             let unknown = farm
                 .try_call("lease_device", json!({ "device": "toaster" }))
                 .await
@@ -664,7 +756,7 @@ plugin "raw_exec" {{
             let lease = farm
                 .call(
                     "lease_device",
-                    json!({ "device": "fake", "holder": "it-cycle", "duration_minutes": 10 }),
+                    json!({ "device": "fake", "holder": holder, "duration_minutes": 10 }),
                 )
                 .await;
             let lease_id = lease["lease_id"].as_str().unwrap().to_owned();
@@ -696,9 +788,7 @@ plugin "raw_exec" {{
                 "{renewed:#}"
             );
 
-            let mine = farm
-                .call("list_leases", json!({ "holder": "it-cycle" }))
-                .await;
+            let mine = farm.call("list_leases", json!({ "holder": holder })).await;
             assert_eq!(mine.as_array().unwrap().len(), 1);
             let others = farm
                 .call("list_leases", json!({ "holder": "someone-else" }))
@@ -1036,6 +1126,88 @@ plugin "raw_exec" {{
                 .await;
             assert_eq!(status, 200, "{body:#}");
             farm.wait_ready(&waiting).await;
+            farm.stop().await;
+        }
+
+        #[tokio::test]
+        #[ignore = "needs a nomad binary; see the module docs"]
+        #[expect(
+            clippy::significant_drop_tightening,
+            reason = "the farm is consumed by `stop` at the end, never dropped early"
+        )]
+        async fn leases_of_unknown_templates_are_stopped() {
+            let farm = Farm::start(ClusterOptions::default(), BrokerOptions::default()).await;
+            let stray = farm.dispatch_stray().await;
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while !farm.job_stopped(&stray).await {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the broker left {stray} running"
+                );
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            let leases = farm
+                .call("list_leases", json!({ "include_ended": true }))
+                .await;
+            assert_eq!(leases.as_array().unwrap().len(), 0, "{leases:#}");
+            farm.stop().await;
+        }
+
+        #[tokio::test]
+        #[ignore = "needs a nomad binary; see the module docs"]
+        #[expect(
+            clippy::significant_drop_tightening,
+            reason = "the farm is consumed by `stop` at the end, never dropped early"
+        )]
+        async fn rebuilt_node_is_listed_once() {
+            let mut farm = Farm::start(
+                ClusterOptions {
+                    lossy_client: true,
+                    ..ClusterOptions::default()
+                },
+                BrokerOptions::default(),
+            )
+            .await;
+            farm.cluster.kill_lossy_client();
+            farm.cluster.replace_lossy_client();
+
+            // Wait until Nomad lists the old entry as down next to the new one,
+            // and the broker has seen that.
+            let deadline = std::time::Instant::now() + Duration::from_mins(1);
+            loop {
+                let nodes: serde_json::Value = farm
+                    .http
+                    .get(format!("{}/v1/nodes", farm.cluster.address()))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                let statuses: Vec<&str> = nodes
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|node| node["Name"] == "lossy")
+                    .map(|node| node["Status"].as_str().unwrap())
+                    .collect();
+                if statuses.contains(&"down") && statuses.contains(&"ready") {
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline, "{statuses:?}");
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+
+            let status = farm.call("farm_status", json!({})).await;
+            let lossy: Vec<&serde_json::Value> = status["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|node| node["name"] == "lossy")
+                .collect();
+            assert_eq!(lossy.len(), 1, "{status:#}");
+            assert_eq!(lossy[0]["up"], true, "{status:#}");
             farm.stop().await;
         }
     }

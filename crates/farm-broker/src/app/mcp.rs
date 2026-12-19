@@ -267,14 +267,10 @@ impl FarmMcp {
         &self,
         Parameters(params): Parameters<ListLeasesParams>,
     ) -> Result<String, String> {
-        let holder = params
-            .holder
-            .as_deref()
-            .map(str::trim)
-            .filter(|h| !h.is_empty());
-        let leases = self
-            .broker
-            .list(holder, params.include_ended.unwrap_or(false));
+        let leases = self.broker.list(
+            params.holder.as_deref(),
+            params.include_ended.unwrap_or(false),
+        );
         reply(&leases)
     }
 
