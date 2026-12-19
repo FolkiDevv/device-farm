@@ -166,8 +166,10 @@ job "android" {
         memory = var.memory
       }
 
-      # Give the emulator a moment to shut down cleanly on release.
-      kill_timeout = "20s"
+      # The image's entrypoint exits on neither SIGINT nor SIGTERM (measured:
+      # Nomad always had to kill it), and a disposable device has nothing to
+      # save. Kill it quickly so that its memory is free for the next lease.
+      kill_timeout = "2s"
     }
   }
 }

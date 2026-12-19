@@ -155,9 +155,9 @@ job "android-tv" {
         memory = var.memory
       }
 
-      # The image stops the emulator on SIGTERM.
+      # The image stops the emulator on SIGTERM or SIGINT in about 4 s.
       kill_signal  = "SIGTERM"
-      kill_timeout = "15s"
+      kill_timeout = "10s"
     }
   }
 }
