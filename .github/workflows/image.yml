@@ -1,8 +1,9 @@
 name: Image
 
-# Builds the broker image and publishes it to GitHub Container Registry as
-# ghcr.io/<owner>/<repo>. Publishing happens only for version tags (`v1.2.3`)
-# and manual runs; pull requests that touch the image only build it.
+# Builds the broker image and the device images, and publishes them to GitHub
+# Container Registry: the broker as ghcr.io/<owner>/<repo>, device images as
+# ghcr.io/<owner>/<repo>-<device>. Publishing happens only for version tags
+# (`v1.2.3`) and manual runs; pull requests that touch an image only build it.
 
 on:
   push:
@@ -11,6 +12,7 @@ on:
     paths:
       - Dockerfile
       - .dockerignore
+      - images/**
       - .github/workflows/image.yml
   workflow_dispatch:
 
@@ -23,15 +25,38 @@ concurrency:
 
 jobs:
   image:
-    name: Build and publish
+    name: Build and publish ${{ matrix.name }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: broker
+            context: .
+            suffix: ""
+            cache: true
+          - name: android-tv
+            context: images/android-tv
+            suffix: -android-tv
+            # The layers are downloads from Google, about 10 GB unpacked: a
+            # cache would cost more than fetching them again.
+            cache: false
+          - name: linux-desktop
+            context: images/linux-desktop
+            suffix: -linux-desktop
+            cache: true
     env:
       PUBLISH: ${{ github.event_name != 'pull_request' }}
     steps:
       - uses: actions/checkout@v7
+      - name: Make room for a large image
+        if: matrix.name == 'android-tv'
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
       - uses: docker/setup-buildx-action@v4
       - name: Log in to GitHub Container Registry
         if: env.PUBLISH == 'true'
@@ -44,7 +69,7 @@ jobs:
         id: meta
         uses: docker/metadata-action@v6
         with:
-          images: ghcr.io/${{ github.repository }}
+          images: ghcr.io/${{ github.repository }}${{ matrix.suffix }}
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
@@ -52,10 +77,10 @@ jobs:
             type=sha
       - uses: docker/build-push-action@v7
         with:
-          context: .
+          context: ${{ matrix.context }}
           platforms: linux/amd64
           push: ${{ env.PUBLISH == 'true' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: ${{ matrix.cache && format('type=gha,scope={0}', matrix.name) || '' }}
+          cache-to: ${{ matrix.cache && format('type=gha,mode=max,scope={0}', matrix.name) || '' }}

@@ -477,15 +477,20 @@ plugin "raw_exec" {{
                 let vars = templates.path().join("vars");
                 std::fs::create_dir_all(&jobs).unwrap();
                 std::fs::create_dir_all(&vars).unwrap();
-                for (from, to) in [
-                    ("jobs/android.nomad.hcl", "android.nomad.hcl"),
-                    (
-                        "jobs/testing/fake-device.nomad.hcl",
-                        "fake-device.nomad.hcl",
-                    ),
-                ] {
-                    std::fs::copy(repo_root().join(from), jobs.join(to)).unwrap();
+                // Every shipped template, so the broker checks them all, plus
+                // the fake device the tests lease.
+                for entry in std::fs::read_dir(repo_root().join("jobs")).unwrap() {
+                    let path = entry.unwrap().path();
+                    let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+                    if name.ends_with(".nomad.hcl") {
+                        std::fs::copy(&path, jobs.join(name)).unwrap();
+                    }
                 }
+                std::fs::copy(
+                    repo_root().join("jobs/testing/fake-device.nomad.hcl"),
+                    jobs.join("fake-device.nomad.hcl"),
+                )
+                .unwrap();
                 let fake = PathBuf::from(env!("CARGO_BIN_EXE_farm-fake-device"));
                 std::fs::write(
                     vars.join("fake-device.vars.hcl"),
@@ -878,10 +883,9 @@ plugin "raw_exec" {{
                 .iter()
                 .map(|d| d["device"].as_str().unwrap())
                 .collect();
-            assert!(
-                devices.contains(&"fake") && devices.contains(&"android"),
-                "{status:#}"
-            );
+            for device in ["fake", "android", "android-tv", "linux-desktop"] {
+                assert!(devices.contains(&device), "{device}: {status:#}");
+            }
             assert_eq!(status["nodes"][0]["up"], true);
             assert_eq!(status["nodes"][0]["open"], true);
 
