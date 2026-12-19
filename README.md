@@ -264,9 +264,14 @@ A 401 means the token is wrong; a 403 means it is a valid token but not the owne
 A template is a Nomad job file in `FARM_TEMPLATES_DIR`, named `<name>.nomad.hcl`; it is a plain
 Nomad job that the broker registers and dispatches. Values that depend on the installation
 (image tags, node classes, sizes) are HCL2 variables; the broker reads them from
-`<FARM_TEMPLATE_VARS_DIR>/<name>.vars.hcl` when that file exists. Commit only
-`<name>.vars.example.hcl` with fictional values. `jobs/android.nomad.hcl` is the reference
-template; `jobs/testing/fake-device.nomad.hcl` is the fake device the tests use.
+`<FARM_TEMPLATE_VARS_DIR>/<name>.vars.hcl`. A template without such a file uses its defaults
+(the broker logs it). A values directory that is set but missing, a values file the broker
+cannot read (permissions, not UTF-8) and one Nomad cannot parse all stop the broker at start:
+falling back to the defaults would start devices from a different image or profile. The user
+the broker runs as needs search (`x`) permission on the directory and read permission on its
+files. Commit only `<name>.vars.example.hcl` with fictional values. `jobs/android.nomad.hcl`
+is the reference template; `jobs/testing/fake-device.nomad.hcl` is the fake device the tests
+use.
 
 The job must be:
 
