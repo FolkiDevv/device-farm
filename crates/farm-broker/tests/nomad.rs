@@ -951,6 +951,17 @@ plugin "raw_exec" {{
 
             let mine = farm.call("list_leases", json!({ "holder": holder })).await;
             assert_eq!(mine.as_array().unwrap().len(), 1);
+            // The lease secret goes to whoever names the lease, never to listings.
+            let secret = endpoint["connect"]
+                .as_str()
+                .unwrap()
+                .rsplit(' ')
+                .next()
+                .unwrap();
+            assert_eq!(secret.len(), 36, "{ready:#}");
+            let listed = mine[0]["endpoints"][0]["connect"].as_str().unwrap();
+            assert!(!listed.contains(secret), "{mine:#}");
+            assert!(listed.contains("get_lease"), "{mine:#}");
             let others = farm
                 .call("list_leases", json!({ "holder": "someone-else" }))
                 .await;

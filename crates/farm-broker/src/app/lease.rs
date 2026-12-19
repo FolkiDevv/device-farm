@@ -219,10 +219,29 @@ pub(super) struct LeaseView {
     pub(crate) alloc_id: Option<String>,
 }
 
+/// What listings show in place of a lease secret.
+pub(super) const SECRET_PLACEHOLDER: &str = "<secret: get_lease shows it>";
+
 impl LeaseView {
     /// Whether the lease still holds or waits for a device.
     pub(crate) fn is_active(&self) -> bool {
         self.state != LeaseState::Ended
+    }
+
+    /// The view with the lease secret (`{alloc_id}` in hints) blanked out of
+    /// the connect hints. Listings show every lease, so they carry no
+    /// secrets; only a caller who names the lease sees its secret.
+    pub(crate) fn without_secrets(mut self) -> Self {
+        if let Some(alloc_id) = &self.alloc_id {
+            for connect in self
+                .endpoints
+                .iter_mut()
+                .filter_map(|endpoint| endpoint.connect.as_mut())
+            {
+                *connect = connect.replace(alloc_id.as_str(), SECRET_PLACEHOLDER);
+            }
+        }
+        self
     }
 }
 
@@ -296,8 +315,9 @@ fn endpoints(template: &Template, alloc: &AllocStub, node: Option<&NodeView>) ->
 
 /// Fills the `{host}`, `{port}`, `{address}` and `{alloc_id}` placeholders of a
 /// hint. The allocation id is a random UUID Nomad makes for each lease, which
-/// the task also sees (`NOMAD_ALLOC_ID`): templates use it as a per-lease
-/// password.
+/// the task also sees (`NOMAD_ALLOC_ID`): templates use it as the lease
+/// secret, the password for whoever reaches the device's ports.
+/// [`LeaseView::without_secrets`] keeps it out of listings.
 #[expect(
     clippy::literal_string_with_formatting_args,
     reason = "template hint placeholders, not format arguments"
@@ -1074,6 +1094,16 @@ mod tests {
         assert_eq!(
             view.endpoints[1].connect.as_deref(),
             Some("ssh -p 25900 farm@192.0.2.10, password alloc-1")
+        );
+
+        let listed = view.without_secrets();
+        assert_eq!(
+            listed.endpoints[1].connect.as_deref(),
+            Some("ssh -p 25900 farm@192.0.2.10, password <secret: get_lease shows it>")
+        );
+        assert_eq!(
+            listed.endpoints[0].connect.as_deref(),
+            Some("adb connect 192.0.2.10:25555")
         );
     }
 
