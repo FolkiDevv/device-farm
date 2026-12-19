@@ -176,7 +176,10 @@ below). A manual command always beats the schedule; when it runs out, the node f
 schedule again.
 
 - `farm node pause` closes the node now: no new leases, and running ones end after the grace
-  (`FARM_CLOSE_GRACE` unless the command gives `--grace`; `--keep-leases` leaves them alone).
+  (`FARM_CLOSE_GRACE` unless the command gives `--grace`). A pause only ever shortens leases:
+  they still end no later than the schedule would end them (the window's end plus `grace`), so
+  `--keep-leases` means "do not stop them before the schedule would", and a longer `--grace`
+  than that is cut to it. When a pause lapses, leases go back to the schedule's deadline.
 - `farm node open` opens it outside the schedule until a time. If the schedule is closed then,
   the node closes as at the end of a window: `close_margin` before, `grace` after, counted from
   the end of the opening. An opening that runs into a window joins it.
@@ -233,7 +236,7 @@ CLI uses it.
 | `GET /api/status`                |                                                            | Same as `farm_status`.                                         |
 | `GET /api/leases`                | query `holder`, `include_ended`                            | Same as `list_leases`.                                         |
 | `POST /api/leases/release`       | `{"lease_id": "..."}`                                      | Ends any lease (`stopped_by_owner`).                           |
-| `POST /api/nodes/{name}/close`   | `{"for": "2h"}` or `{"until": "<RFC 3339>"}`, `reason`, `grace`, `keep_leases` | Closes a node: no new leases; running ones end after the grace, unless `keep_leases`. Without `for`/`until` the node stays closed until opened or resumed. |
+| `POST /api/nodes/{name}/close`   | `{"for": "2h"}` or `{"until": "<RFC 3339>"}`, `reason`, `grace`, `keep_leases` | Closes a node: no new leases; running ones end after the grace, unless `keep_leases`, and never later than the schedule ends them. Without `for`/`until` the node stays closed until opened or resumed. |
 | `POST /api/nodes/{name}/open`    | `{"for": "1h"}` or `{"until": "..."}`                      | Opens a node until then. Without a schedule file the time may be left out: the node opens for good. |
 | `POST /api/nodes/{name}/resume`  |                                                            | Drops the node's override: it follows its schedule again.      |
 

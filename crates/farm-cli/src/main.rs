@@ -55,10 +55,12 @@ enum NodeAction {
         /// Why, shown to agents.
         #[arg(long)]
         reason: Option<String>,
-        /// How long running devices may continue (default: the broker's).
+        /// How long running devices may continue (default: the broker's),
+        /// never past the end the schedule gives them.
         #[arg(long, value_parser = check_duration)]
         grace: Option<String>,
-        /// Leave running devices until their own end.
+        /// Leave running devices until their own end or the end the
+        /// schedule gives them, whichever comes first.
         #[arg(long)]
         keep_leases: bool,
     },

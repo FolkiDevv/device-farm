@@ -177,6 +177,38 @@ fn minus(at: Timestamp, duration: Duration) -> Timestamp {
         .unwrap_or(Timestamp::MIN)
 }
 
+fn earliest(a: Option<Timestamp>, b: Option<Timestamp>) -> Option<Timestamp> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// When devices running on a node must end by its hours (the schedule and
+/// the owner's openings, `times`): `grace` after the opening that holds
+/// them ends. `None` when that end is not in sight.
+fn lease_deadline(
+    times: &OpenTimes,
+    stored: Option<&Override>,
+    grace: Duration,
+    now: Timestamp,
+) -> Option<Timestamp> {
+    if times.is_open(now) {
+        return times.closes_after(now).map(|end| add(end, grace));
+    }
+    // The node closed when its last opening ended or when an owner's
+    // opening lapsed, whichever was later. A lapsed close says nothing
+    // about when the hours ended.
+    let lapsed = stored
+        .filter(|o| o.open)
+        .and_then(|o| o.until)
+        .filter(|until| *until <= now);
+    let since = times.closed_since(now).max(lapsed);
+    // Closed for longer than the schedule looks back: no lease has a
+    // right to run there.
+    Some(since.map_or(now, |since| add(since, grace)))
+}
+
 /// Works out a node's state at `now` from its hours (`times`, already
 /// computed around `now`) and its stored override, active or lapsed.
 pub(super) fn timing(
@@ -187,8 +219,15 @@ pub(super) fn timing(
     now: Timestamp,
 ) -> Timing {
     let active = stored.filter(|o| o.active(now));
-    if let Some(o) = active {
-        times.set(now, o.until, o.open);
+    // The hours that decide how long running devices may stay: the
+    // schedule and the owner's openings. A manual close can end them
+    // sooner, never later.
+    if let Some(o) = active.filter(|o| o.open) {
+        times.set(now, o.until, true);
+    }
+    let lease_deadline = lease_deadline(&times, stored, rules.grace, now);
+    if let Some(o) = active.filter(|o| !o.open) {
+        times.set(now, o.until, false);
     }
     let open_now = times.is_open(now);
     let closes_at = times.closes_after(now);
@@ -213,16 +252,11 @@ pub(super) fn timing(
     };
 
     let leases_end_at = match (state, active) {
-        (NodeState::Closed, Some(o)) => o.evict_at,
-        (NodeState::Closed, None) => {
-            // The node closed when its last opening ended or when an
-            // override that kept it open lapsed, whichever was later.
-            let lapsed = stored.and_then(|o| o.until).filter(|until| *until <= now);
-            let since = times.closed_since(now).max(lapsed);
-            // Closed for longer than the schedule looks back: no lease has a
-            // right to run there.
-            Some(since.map_or(now, |since| add(since, rules.grace)))
-        }
+        // The owner's close ends devices at its own time or when the hours
+        // would have, whichever comes first; without its own time (keep
+        // leases), when the hours would have.
+        (NodeState::Closed, Some(o)) if !o.open => earliest(o.evict_at, lease_deadline),
+        (NodeState::Closed, _) => lease_deadline,
         _ => None,
     };
 
@@ -590,6 +624,61 @@ mod tests {
         let back = scheduled(at("11:00"), Some(&pause));
         assert_eq!(back.state, NodeState::Open);
         assert_eq!(back.control, Control::Schedule);
+    }
+
+    fn pause(set_at: Timestamp, until: Timestamp, evict_at: Option<Timestamp>) -> Override {
+        Override {
+            open: false,
+            until: Some(until),
+            reason: String::new(),
+            evict_at,
+            set_at,
+        }
+    }
+
+    #[test]
+    fn a_pause_never_lets_leases_outlive_the_schedule() {
+        // The window ended at 12:00: leases end at 12:10 whatever the pause
+        // set after it says.
+        for evict_at in [Some(at("12:15")), Some(at("14:05")), None] {
+            let late = pause(at("12:05"), at("13:05"), evict_at);
+            assert_eq!(
+                scheduled(at("12:06"), Some(&late)).leases_end_at,
+                Some(at("12:10")),
+                "evict_at {evict_at:?}"
+            );
+        }
+        // Keeping leases inside the window keeps them to the window's end
+        // plus the grace, not forever.
+        let keep = pause(at("11:00"), at("13:00"), None);
+        assert_eq!(
+            scheduled(at("11:00"), Some(&keep)).leases_end_at,
+            Some(at("12:10"))
+        );
+        assert_eq!(
+            scheduled(at("12:30"), Some(&keep)).leases_end_at,
+            Some(at("12:10"))
+        );
+        // A shorter grace than the schedule's still wins.
+        let short = pause(at("11:00"), at("13:00"), Some(at("11:05")));
+        assert_eq!(
+            scheduled(at("11:00"), Some(&short)).leases_end_at,
+            Some(at("11:05"))
+        );
+    }
+
+    #[test]
+    fn a_lapsed_pause_does_not_move_the_deadline() {
+        let short = pause(at("11:58"), at("12:03"), Some(at("12:08")));
+        assert_eq!(
+            scheduled(at("12:00"), Some(&short)).leases_end_at,
+            Some(at("12:08"))
+        );
+        // Lapsed at 12:03: the schedule's deadline again, not 12:03 + grace.
+        assert_eq!(
+            scheduled(at("12:04"), Some(&short)).leases_end_at,
+            Some(at("12:10"))
+        );
     }
 
     #[test]
