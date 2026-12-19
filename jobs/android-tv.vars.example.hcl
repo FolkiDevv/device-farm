@@ -5,7 +5,7 @@
 image         = "ghcr.io/example/device-farm-android-tv:1.2.3"
 vnc           = true
 emulator_args = ""
-memory        = 3072
+memory        = 4096
 cpu           = 4000
 boot_timeout  = "15m"
 node_class    = "farm-x86"
