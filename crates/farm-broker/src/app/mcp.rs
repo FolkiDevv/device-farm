@@ -286,8 +286,9 @@ impl FarmMcp {
         it is up; its state (open: takes new devices; closing: its opening ends soon, no new \
         devices; closed: no new devices, running ones end at leases_end_at); what decides it \
         (schedule, manual, default or nomad); when it next changes (next_change_at, opens_at, \
-        closes_at); free memory and running devices. Nodes open on a schedule, so use it to \
-        pick a device type or to judge how long a queued lease may wait.",
+        closes_at); free memory and running devices; and warnings about the schedule file. \
+        Nodes open on a schedule, so use it to pick a device type or to judge how long a \
+        queued lease may wait.",
         annotations(read_only_hint = true)
     )]
     fn farm_status(&self) -> Result<String, String> {

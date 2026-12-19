@@ -332,6 +332,11 @@ pub fn render_nodes(status: &Value, only: Option<&str>, now: Timestamp, tz: &Tim
     if status["nomad_reachable"] == false {
         out.push_str("(the broker cannot reach Nomad right now; this may be stale)\n");
     }
+    for warning in status["warnings"].as_array().into_iter().flatten() {
+        if let Some(warning) = warning.as_str() {
+            writeln!(out, "warning: {warning}").unwrap_or_default();
+        }
+    }
     out
 }
 
@@ -436,6 +441,17 @@ mod tests {
         );
         let one = render_nodes(&status, Some("node-b"), now(), &tz());
         assert_eq!(one.lines().count(), 2, "{one}");
+
+        let mut warned = status;
+        warned["warnings"] =
+            json!(["the schedule file names node \"node-x\", which Nomad does not know"]);
+        let table = render_nodes(&warned, None, now(), &tz());
+        assert!(
+            table.ends_with(
+                "warning: the schedule file names node \"node-x\", which Nomad does not know\n"
+            ),
+            "{table}"
+        );
     }
 
     #[test]

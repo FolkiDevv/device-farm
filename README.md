@@ -140,13 +140,22 @@ nodes:
   gap's length (`02:30` becomes `03:30` on the spring change), and a time that occurs twice
   means its first occurrence.
 - **Every node the farm should use must be listed.** A node that Nomad knows but the file
-  leaves out stays closed, with the reason "not in the schedule file", and the broker warns
-  about it at startup; names in the file that Nomad does not know are warned about too. A
-  client that joins the cluster unannounced is someone's machine and gets no devices until the
-  owner lists it.
+  leaves out stays closed, with the reason "not in the schedule file". A client that joins the
+  cluster unannounced is someone's machine and gets no devices until the owner lists it. Names
+  in the file that Nomad does not know (often a typo, which leaves the real node out) and nodes
+  the file leaves out are logged once and listed under `warnings` in `farm_status` and at the
+  end of `farm nodes`.
 
 Without a schedule file every node is open, as before schedules existed; only manual closes
 and Nomad-side drains close a node.
+
+Turning a schedule on (or restarting the broker with a new file) never stops running devices
+without warning. A device whose deadline had already passed when the broker started (its node
+is closed by the new schedule, has `windows: []`, is left out of the file, or was closed by its
+schedule while no broker ran) gets `grace` from the broker's start: agents see `node_closed`
+and `ends_at` and can wrap up. Restarts cannot stretch this without end: only devices still
+past their deadline get it, a broker that stays up for `grace` stops them, and a device never
+outlives its own lease term (`renewable_until`). A restart before the deadline keeps it.
 
 ### What happens at the edges of a window
 

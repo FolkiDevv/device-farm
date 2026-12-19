@@ -464,7 +464,9 @@ plugin "raw_exec" {{
             pub(crate) mcp: RunningService<RoleClient, ()>,
             pub(crate) http: reqwest::Client,
             config: Config,
-            _templates: Scratch,
+            /// The environment the configuration was read from.
+            env: Vec<(&'static str, String)>,
+            templates: Scratch,
         }
 
         impl Farm {
@@ -535,7 +537,8 @@ plugin "raw_exec" {{
                     mcp,
                     http: reqwest::Client::new(),
                     config,
-                    _templates: templates,
+                    env,
+                    templates,
                 }
             }
 
@@ -568,6 +571,29 @@ plugin "raw_exec" {{
                     .as_ref()
                     .unwrap()
                     .join(format!("{name}.vars.hcl"))
+            }
+
+            /// Restarts the broker with `schedule` as its schedule file (`{node}`
+            /// stands for the dev agent's node name), the way a redeploy with a
+            /// new file does.
+            pub(crate) async fn restart_broker_with_schedule(&mut self, schedule: &str) {
+                let path = self.templates.path().join("schedule.yaml");
+                std::fs::write(
+                    &path,
+                    schedule.replace("{node}", &self.cluster.dev_node_name()),
+                )
+                .unwrap();
+                self.env.retain(|(name, _)| *name != "FARM_SCHEDULE_FILE");
+                self.env
+                    .push(("FARM_SCHEDULE_FILE", path.display().to_string()));
+                let env = self.env.clone();
+                self.config = Config::from_lookup(|key| {
+                    env.iter()
+                        .find(|(name, _)| *name == key)
+                        .map(|(_, value)| value.clone())
+                })
+                .unwrap();
+                self.restart_broker().await;
             }
 
             /// A fresh MCP client for the current broker.
@@ -1858,6 +1884,67 @@ plugin "raw_exec" {{
                 "ended before the grace"
             );
             assert_eq!(ended["reason"], "node_closed");
+            farm.stop().await;
+        }
+
+        #[tokio::test]
+        #[ignore = "needs a nomad binary; see the module docs"]
+        #[expect(
+            clippy::significant_drop_tightening,
+            reason = "the farm is consumed by `stop` at the end, never dropped early"
+        )]
+        async fn turning_the_schedule_on_gives_running_leases_the_grace() {
+            // A farm without a schedule, with a device running.
+            let mut farm = Farm::start(ClusterOptions::default(), BrokerOptions::default()).await;
+            let node = farm.node_name().await;
+            let lease = farm.lease(json!({ "device": "fake" })).await;
+            farm.wait_ready(&lease).await;
+
+            // The new schedule file misspells the node: the real node is left
+            // out, so it is closed, and the name in the file matches nothing.
+            let restarted = Timestamp::now();
+            farm.restart_broker_with_schedule(&format!(
+                "timezone: UTC\nclose_margin: 0s\ngrace: 20s\nnodes:\n  {node}-typo:\n    windows:\n      - {{ days: mon-sun, from: \"00:00\", to: \"24:00\" }}\n",
+            ))
+            .await;
+            let after = farm.call("get_lease", json!({ "lease_id": lease })).await;
+            assert_eq!(after["state"], "ready", "not stopped at once: {after:#}");
+            assert_eq!(after["reason"], "node_closed", "{after:#}");
+            let ends_at = ts(&after["ends_at"]);
+            assert!(
+                ends_at >= restarted + secs(20) && ends_at <= Timestamp::now() + secs(20),
+                "the grace counts from the broker's start: {after:#}"
+            );
+
+            let status = farm.call("farm_status", json!({})).await;
+            let warnings = status["warnings"].to_string();
+            assert!(
+                warnings.contains(&format!("{node}-typo")) && warnings.contains("does not know"),
+                "{status:#}"
+            );
+            assert!(
+                warnings.contains(&format!("node \\\"{node}\\\" is not in the schedule file")),
+                "{status:#}"
+            );
+            let table = farm_cli::render_nodes(
+                &farm.farm_cli(OWNER_TOKEN).status().await.unwrap(),
+                None,
+                Timestamp::now(),
+                &TimeZone::UTC,
+            );
+            assert!(
+                table.contains("warning: the schedule file names node"),
+                "{table}"
+            );
+
+            let ended = farm
+                .wait_for(&lease, Duration::from_mins(1), |l| l["state"] == "ended")
+                .await;
+            assert!(
+                Timestamp::now() >= restarted + secs(19),
+                "ended before the grace"
+            );
+            assert_eq!(ended["reason"], "node_closed", "{ended:#}");
             farm.stop().await;
         }
     }

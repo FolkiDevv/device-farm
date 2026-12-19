@@ -97,6 +97,9 @@ pub(super) struct FarmStatus {
     pub(crate) nodes: Vec<NodeView>,
     pub(crate) device_types: Vec<DeviceType>,
     pub(crate) leases: LeaseCounts,
+    /// Mismatches between the schedule file and Nomad's nodes.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) warnings: Vec<String>,
 }
 
 /// How the owner closes a node.
@@ -139,6 +142,11 @@ struct Inner {
     templates: Vec<Template>,
     /// Node hours; `None` keeps every node open.
     schedule: Option<Schedule>,
+    /// When this broker started serving: deadlines that passed before it
+    /// count from here (see [`Rules::started_at`]).
+    started_at: Timestamp,
+    /// Schedule warnings already logged, so each is logged once.
+    logged_warnings: Mutex<Vec<String>>,
     snapshot: RwLock<Snapshot>,
     /// Bumped after every reconcile pass; waiters watch it.
     changed: watch::Sender<u64>,
@@ -262,6 +270,8 @@ impl Broker {
                 settings: setup.settings.clone(),
                 templates,
                 schedule: setup.schedule.clone(),
+                started_at: Timestamp::now(),
+                logged_warnings: Mutex::new(Vec::new()),
                 snapshot: RwLock::new(Snapshot::default()),
                 changed,
                 wake: Notify::new(),
@@ -273,30 +283,49 @@ impl Broker {
         // One pass before serving, so the first answers already know the
         // nodes and the leases that survived a restart.
         broker.pass().await;
-        broker.check_schedule_names();
         Ok(broker)
     }
 
-    /// Warns about names in the schedule file that Nomad does not know, and
-    /// about nodes the file leaves out (they stay closed).
-    fn check_schedule_names(&self) {
+    /// Mismatches between the schedule file and Nomad's nodes: names the file
+    /// gives that Nomad does not know (a typo leaves the real node closed),
+    /// and nodes the file leaves out (they stay closed). Empty while the
+    /// broker knows no nodes.
+    fn schedule_warnings(&self, nodes: &[NodeView]) -> Vec<String> {
         let Some(schedule) = &self.inner.schedule else {
-            return;
+            return Vec::new();
         };
-        let nodes = self.nodes();
         if nodes.is_empty() {
-            return; // Nomad was not reachable; nothing to compare with.
+            return Vec::new(); // Nomad was not reachable; nothing to compare with.
         }
-        for name in schedule.node_names() {
-            if !nodes.iter().any(|node| node.name == name) {
-                tracing::warn!(node = %name, "the schedule names a node Nomad does not know");
+        let mut warnings: Vec<String> = schedule
+            .node_names()
+            .filter(|name| !nodes.iter().any(|node| node.name == *name))
+            .map(|name| format!("the schedule file names node {name:?}, which Nomad does not know"))
+            .collect();
+        warnings.extend(
+            nodes
+                .iter()
+                .filter(|node| schedule.open_times(&node.name, Timestamp::now()).is_none())
+                .map(|node| {
+                    format!(
+                        "node {:?} is not in the schedule file, so it stays closed",
+                        node.name
+                    )
+                }),
+        );
+        warnings
+    }
+
+    /// Logs schedule warnings that are new since the last pass.
+    fn log_schedule_warnings(&self) {
+        let warnings = self.schedule_warnings(&self.nodes());
+        let mut logged = lock(&self.inner.logged_warnings);
+        for warning in &warnings {
+            if !logged.contains(warning) {
+                tracing::warn!("{warning}");
             }
         }
-        for node in &nodes {
-            if schedule.open_times(&node.name, Timestamp::now()).is_none() {
-                tracing::warn!(node = %node.name, "node is not in the schedule file; it stays closed");
-            }
-        }
+        *logged = warnings;
     }
 
     /// Timing settings for node state: the schedule's, or without one no
@@ -306,10 +335,12 @@ impl Broker {
             Rules {
                 close_margin: Duration::ZERO,
                 grace: self.inner.settings.close_grace,
+                started_at: self.inner.started_at,
             },
             |schedule| Rules {
                 close_margin: schedule.close_margin,
                 grace: schedule.grace,
+                started_at: self.inner.started_at,
             },
         )
     }
@@ -349,6 +380,7 @@ impl Broker {
                 .unwrap_or_else(PoisonError::into_inner)
                 .reachable = false;
         }
+        self.log_schedule_warnings();
         *lock(&self.inner.last_pass) = Some(Instant::now());
         self.inner.changed.send_modify(|n| *n = n.wrapping_add(1));
     }
@@ -700,6 +732,7 @@ impl Broker {
         FarmStatus {
             updated_at: snapshot.updated_at,
             nomad_reachable: snapshot.reachable,
+            warnings: self.schedule_warnings(&snapshot.nodes),
             nodes: snapshot.nodes.clone(),
             device_types: self
                 .inner

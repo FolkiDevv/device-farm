@@ -122,6 +122,10 @@ pub(super) struct Rules {
     pub(crate) close_margin: Duration,
     /// Running devices continue this long after an opening ends.
     pub(crate) grace: Duration,
+    /// When this broker started. Devices whose deadline had already
+    /// passed by then were never ended by it, so they get `grace` from
+    /// this moment instead of ending at once.
+    pub(crate) started_at: Timestamp,
 }
 
 /// Whether a node takes new devices.
@@ -204,9 +208,9 @@ fn lease_deadline(
         .and_then(|o| o.until)
         .filter(|until| *until <= now);
     let since = times.closed_since(now).max(lapsed);
-    // Closed for longer than the schedule looks back: no lease has a
-    // right to run there.
-    Some(since.map_or(now, |since| add(since, grace)))
+    // Closed for longer than the schedule looks back: the deadline is long
+    // past.
+    Some(since.map_or(Timestamp::MIN, |since| add(since, grace)))
 }
 
 /// Works out a node's state at `now` from its hours (`times`, already
@@ -259,6 +263,19 @@ pub(super) fn timing(
         (NodeState::Closed, _) => lease_deadline,
         _ => None,
     };
+    // A deadline that passed before this broker started was never
+    // enforced: the schedule was just turned on, the node was left out of
+    // it, or no broker ran then. Devices still running get the grace from
+    // the start instead of ending without warning. Each restart can do
+    // this only for devices still past their deadline, and a broker that
+    // runs for `grace` ends them.
+    let leases_end_at = leases_end_at.map(|at| {
+        if at < rules.started_at {
+            add(rules.started_at, rules.grace)
+        } else {
+            at
+        }
+    });
 
     let closed_reason = match state {
         NodeState::Open => None,
@@ -496,10 +513,12 @@ mod tests {
         .unwrap()
     }
 
+    /// The broker started at 08:00 that day.
     fn rules() -> Rules {
         Rules {
             close_margin: Duration::from_mins(15),
             grace: Duration::from_mins(10),
+            started_at: at("08:00"),
         }
     }
 
@@ -795,13 +814,49 @@ mod tests {
     }
 
     #[test]
+    fn deadlines_that_passed_before_the_start_count_from_it() {
+        let started = |started_at: Timestamp| Rules {
+            started_at,
+            ..rules()
+        };
+        let closed = |now: Timestamp, rules: Rules| {
+            let times = schedule().open_times("node-a", now).unwrap();
+            timing(Hours::Scheduled, times, None, rules, now).leases_end_at
+        };
+        // The window ended at 12:00, so leases end at 12:10. A broker that
+        // starts at 13:00 (the schedule just turned on) gives the devices it
+        // finds the grace from its start instead of stopping them at once.
+        assert_eq!(closed(at("13:00"), started(at("13:00"))), Some(at("13:10")));
+        assert_eq!(closed(at("13:20"), started(at("13:00"))), Some(at("13:10")));
+        // A restart before the deadline keeps it: restarts mid-grace do not
+        // extend it.
+        assert_eq!(closed(at("12:05"), started(at("12:05"))), Some(at("12:10")));
+        // A node listed with no windows, or left out: from the start too.
+        let now = at("09:00");
+        for hours in [Hours::Scheduled, Hours::Unlisted] {
+            let never = timing(hours, OpenTimes::never(now), None, rules(), now);
+            assert_eq!(never.leases_end_at, Some(at("08:10")), "{hours:?}");
+        }
+        // A pause whose own deadline passed before the start, too.
+        let pause = pause(at("07:00"), at("13:00"), Some(at("07:10")));
+        assert_eq!(
+            scheduled(at("08:00"), Some(&pause)).leases_end_at,
+            Some(at("08:10"))
+        );
+    }
+
+    #[test]
     fn unlisted_nodes_are_closed() {
         let now = at("10:30");
         let closed = timing(Hours::Unlisted, OpenTimes::never(now), None, rules(), now);
         assert_eq!(closed.state, NodeState::Closed);
         assert_eq!(closed.control, Control::Schedule);
         assert_eq!(closed.opens_at, None);
-        assert_eq!(closed.leases_end_at, Some(now), "nothing may run there");
+        assert_eq!(
+            closed.leases_end_at,
+            Some(at("08:10")),
+            "devices found there at start get the grace from the start"
+        );
         assert!(
             closed
                 .closed_reason
