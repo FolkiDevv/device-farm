@@ -49,6 +49,27 @@ jobs:
       - name: cargo test
         run: cargo test --workspace --all-targets --all-features --locked
 
+  integration:
+    name: Integration (Nomad)
+    runs-on: ubuntu-latest
+    env:
+      NOMAD_VERSION: 2.1.1
+      NOMAD_SHA256: 073084f7690fdaea756ff1eff8b669b25c3a6c17778f19ae0c47606973ed3f39
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Nomad
+        run: |
+          curl -fsSLo "$RUNNER_TEMP/nomad.zip" \
+            "https://releases.hashicorp.com/nomad/${NOMAD_VERSION}/nomad_${NOMAD_VERSION}_linux_amd64.zip"
+          echo "${NOMAD_SHA256}  $RUNNER_TEMP/nomad.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/nomad.zip" -d "$RUNNER_TEMP/nomad"
+          echo "NOMAD_BIN=$RUNNER_TEMP/nomad/nomad" >> "$GITHUB_ENV"
+      - name: Broker against Nomad in dev mode
+        run: cargo test -p farm-broker --test nomad --locked -- --ignored --test-threads=1
+
   deny:
     name: Dependencies
     runs-on: ubuntu-latest

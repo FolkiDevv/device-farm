@@ -14,3 +14,7 @@ schedule.yaml
 *.pem
 *.key
 *.token
+
+# Template variable files carry real values.
+*.vars.hcl
+!*.vars.example.hcl
