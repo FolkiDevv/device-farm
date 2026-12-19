@@ -145,12 +145,16 @@ fn minutes(minutes: u32) -> Duration {
     Duration::from_mins(u64::from(minutes))
 }
 
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "used as a map_err callback, which hands over the error by value"
-)]
 fn error(error: BrokerError) -> String {
-    error.to_string()
+    match error {
+        // Nomad errors carry its address and raw responses: log them for the
+        // owner, tell the agent only that the farm is unavailable.
+        BrokerError::Nomad(nomad) => {
+            tracing::warn!(error = %nomad, "tool call failed on a Nomad error");
+            "The farm cannot reach its scheduler right now; try again in a minute.".to_owned()
+        }
+        other => other.to_string(),
+    }
 }
 
 /// The MCP service: one instance per session, all sharing the broker.

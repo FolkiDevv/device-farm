@@ -724,6 +724,17 @@ plugin "raw_exec" {{
                 .await
                 .unwrap_err();
             assert!(not_a_lease.contains("Unknown lease"), "{not_a_lease}");
+            // Ids that would name other Nomad endpoints never reach Nomad.
+            for other_endpoint in [
+                format!("{lease_id}/allocations"),
+                "fake-device/allocations".to_owned(),
+            ] {
+                let error = farm
+                    .try_call("get_lease", json!({ "lease_id": other_endpoint }))
+                    .await
+                    .unwrap_err();
+                assert!(error.contains("Unknown lease"), "{other_endpoint}: {error}");
+            }
 
             farm.stop().await;
         }

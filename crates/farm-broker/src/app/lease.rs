@@ -549,11 +549,15 @@ pub(super) fn due(view: &LeaseView, facts: &LeaseFacts<'_>) -> Option<Action> {
     let now = facts.now;
     let job_running = !facts.job.stop && facts.job.status != "dead";
     match view.state {
+        // Record a derived end before stopping the job: once the job is
+        // stopped, `derive` could only call it `stopped`. A lost device
+        // is recorded even if its job looks finished.
         LeaseState::Ended
-            if facts.record.end_reason.is_none() && view.reason == Some(Reason::Lost) =>
+            if facts.record.end_reason.is_none()
+                && (job_running || view.reason == Some(Reason::Lost)) =>
         {
-            Some(Action::End {
-                reason: Reason::Lost,
+            view.reason.map(|reason| Action::End {
+                reason,
                 message: view.message.clone(),
             })
         }
@@ -570,6 +574,19 @@ pub(super) fn due(view: &LeaseView, facts: &LeaseFacts<'_>) -> Option<Action> {
         }
         LeaseState::Starting => {
             let alloc = facts.live_alloc()?;
+            if facts
+                .node(&alloc.node_name)
+                .and_then(|node| node.leases_end_at)
+                .is_some_and(|at| now >= at)
+            {
+                return Some(Action::End {
+                    reason: Reason::NodeClosed,
+                    message: format!(
+                        "Node {} was closed and the booting device was stopped.",
+                        alloc.node_name
+                    ),
+                });
+            }
             if facts
                 .boot_deadline(alloc)
                 .is_some_and(|deadline| now >= deadline)
@@ -1074,6 +1091,44 @@ mod tests {
         let (view, action) = case.run();
         assert_eq!(view.reason, Some(Reason::BootFailed));
         assert_eq!(action, None);
+    }
+
+    #[test]
+    fn failure_is_recorded_before_the_job_is_stopped() {
+        let mut case = Case::new();
+        case.allocs = vec![alloc("failed")];
+        let (view, action) = case.run();
+        assert_eq!(view.reason, Some(Reason::BootFailed));
+        assert!(
+            matches!(
+                action,
+                Some(Action::End {
+                    reason: Reason::BootFailed,
+                    ..
+                })
+            ),
+            "{action:?}"
+        );
+    }
+
+    #[test]
+    fn closing_node_stops_booting_devices() {
+        let mut case = Case::new();
+        case.allocs = vec![alloc("running")];
+        case.nodes[0].open = false;
+        case.nodes[0].leases_end_at = Some(at(5));
+        case.now = at(5);
+        let (_, action) = case.run();
+        assert!(
+            matches!(
+                action,
+                Some(Action::End {
+                    reason: Reason::NodeClosed,
+                    ..
+                })
+            ),
+            "{action:?}"
+        );
     }
 
     #[test]

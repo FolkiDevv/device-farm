@@ -75,17 +75,17 @@ impl RunningBroker {
 /// # Errors
 ///
 /// [`StartError::Template`] when a template is invalid (fix the file);
+/// [`StartError::Listen`] when the listen address cannot be bound;
 /// [`StartError::Nomad`] when Nomad cannot be reached (worth retrying).
 pub async fn start(config: Config) -> Result<RunningBroker, StartError> {
-    let broker = Broker::start(Setup::from_config(&config)).await?;
+    let listen_error = |error: std::io::Error| {
+        StartError::Listen(format!("cannot listen on {}: {error}", config.listen))
+    };
     let listener = tokio::net::TcpListener::bind(config.listen)
         .await
-        .map_err(|error| {
-            StartError::Nomad(format!("cannot listen on {}: {error}", config.listen))
-        })?;
-    let addr = listener
-        .local_addr()
-        .map_err(|error| StartError::Nomad(error.to_string()))?;
+        .map_err(listen_error)?;
+    let addr = listener.local_addr().map_err(listen_error)?;
+    let broker = Broker::start(Setup::from_config(&config)).await?;
 
     let shutdown = CancellationToken::new();
     let reconcile = tokio::spawn(broker.clone().run());

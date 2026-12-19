@@ -144,6 +144,9 @@ struct Inner {
     checking: Mutex<HashSet<String>>,
     /// When the loop last finished a pass, successful or not.
     last_pass: Mutex<Option<Instant>>,
+    /// Held by each reconcile pass and by owner changes to node overrides,
+    /// so a pass never acts on overrides that changed under it.
+    pass_lock: tokio::sync::Mutex<()>,
 }
 
 /// The device farm broker. Cheap to clone.
@@ -193,6 +196,9 @@ pub enum StartError {
     /// Nomad could not be reached or refused a request.
     #[error("{0}")]
     Nomad(String),
+    /// The listen address cannot be bound: fix the configuration.
+    #[error("{0}")]
+    Listen(String),
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -232,6 +238,7 @@ impl Broker {
                 wake: Notify::new(),
                 checking: Mutex::new(HashSet::new()),
                 last_pass: Mutex::new(None),
+                pass_lock: tokio::sync::Mutex::new(()),
             }),
         };
         // One pass before serving, so the first answers already know the
@@ -381,6 +388,21 @@ impl Broker {
                  call list_leases to see current ones."
             ))
         };
+        // Only ids shaped like a dispatched job, `<template>/dispatch-<id>`,
+        // reach Nomad: anything else could name another endpoint under
+        // `/v1/job/<template>/`.
+        let well_formed = lease_id.split_once('/').is_some_and(|(template, suffix)| {
+            self.template(template).is_some()
+                && suffix.strip_prefix("dispatch-").is_some_and(|rest| {
+                    !rest.is_empty()
+                        && rest
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                })
+        });
+        if !well_formed {
+            return Err(unknown());
+        }
         let job = self.inner.nomad.job(lease_id).await?.ok_or_else(unknown)?;
         if self.template(&job.parent_id).is_none() {
             return Err(unknown());
@@ -625,7 +647,9 @@ impl Broker {
             .nodes()
             .await?
             .into_iter()
-            .find(|node| node.name == name)
+            .filter(|node| node.name == name)
+            // A recreated client keeps its name; its old, down entry lingers.
+            .max_by_key(|node| node.status == "ready")
             .map(|node| node.id)
             .ok_or_else(|| BrokerError::NotFound(format!("Unknown node {name:?}.")))
     }
@@ -668,8 +692,11 @@ impl Broker {
             evict_at: (!request.keep_leases).then(|| add(now, grace)),
             set_at: now,
         };
-        self.put_override(name, &override_).await?;
-        self.inner.nomad.set_eligibility(&node_id, false).await?;
+        {
+            let _pass = self.inner.pass_lock.lock().await;
+            self.put_override(name, &override_).await?;
+            self.inner.nomad.set_eligibility(&node_id, false).await?;
+        }
         tracing::info!(node = %name, until = ?override_.until, "node closed");
         self.refresh().await;
         Ok(self.status())
@@ -689,6 +716,7 @@ impl Broker {
         if until.is_some_and(|until| until <= now) {
             return Err(BrokerError::Invalid("`until` is in the past.".to_owned()));
         }
+        let pass = self.inner.pass_lock.lock().await;
         match until {
             // Open with an end: keep an override so it lapses back later.
             Some(until) => {
@@ -710,6 +738,7 @@ impl Broker {
             }
         }
         self.inner.nomad.set_eligibility(&node_id, true).await?;
+        drop(pass);
         tracing::info!(node = %name, ?until, "node opened");
         self.refresh().await;
         Ok(self.status())
@@ -727,6 +756,7 @@ impl Broker {
 
     /// One pass over the whole farm.
     async fn reconcile(&self) -> Result<(), NomadError> {
+        let _pass = self.inner.pass_lock.lock().await;
         let nomad = &self.inner.nomad;
         let now = Timestamp::now();
 

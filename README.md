@@ -41,7 +41,7 @@ secrets.
 
 | Variable                  | Default                    | Meaning                                                                              |
 | ------------------------- | -------------------------- | ------------------------------------------------------------------------------------ |
-| `NOMAD_ADDR`              | required                   | Nomad HTTP API, such as `http://192.0.2.10:4646`.                                    |
+| `NOMAD_ADDR`              | required                   | Nomad HTTP API, such as `https://192.0.2.10:4646`. With TLS, the broker trusts the system roots; point `SSL_CERT_FILE` at the Nomad CA when it is private. |
 | `NOMAD_TOKEN`             | none                       | Nomad ACL token (see below). Or `NOMAD_TOKEN_FILE`.                                  |
 | `NOMAD_NAMESPACE`         | `default`                  | Namespace for templates, leases and variables.                                       |
 | `FARM_AGENT_TOKEN`        | required                   | Bearer token for agents: MCP only. At least 24 characters. Or `FARM_AGENT_TOKEN_FILE`. |
@@ -66,7 +66,8 @@ token needs, in the broker's namespace: `list-jobs`, `read-job`, `submit-job`, `
 `alloc-exec` (exec readiness checks; `alloc-node-exec` for `raw_exec` tasks), and read, write,
 list and destroy on variables under `farm/*`; plus `node` write, to open and close nodes.
 
-`GET /healthz` answers 200 while the broker reads Nomad, 503 when its loop has stalled.
+`GET /healthz` answers 200 while the reconcile loop runs, 503 when it has stalled. Whether the
+broker reaches Nomad is `nomad_reachable` in `farm_status`.
 
 ### Node addresses
 
@@ -138,7 +139,7 @@ The farm-specific parts are keys in the job's `meta` block:
 | `farm_gpu`            | no                | `true` when the device gets a real GPU. Default `false`.                                       |
 | `farm_preference`     | no                | Integer; among templates matching a request the highest is used. Default 0.                    |
 | `farm_description`    | no                | One line shown to agents.                                                                      |
-| `farm_endpoints`      | no                | Comma-separated port labels of the group `network` handed to agents, such as `adb,vnc`.        |
+| `farm_endpoints`      | yes               | Comma-separated port labels of the group `network` handed to agents, such as `adb,vnc`.        |
 | `farm_hint_<label>`   | no                | How to connect to that endpoint; `{host}`, `{port}` and `{address}` (`host:port`) are filled in. |
 | `farm_ready`          | yes               | `tcp` or `exec`: how the broker decides the device has booted.                                 |
 | `farm_ready_port`     | for `tcp`         | Port label that must accept a TCP connection.                                                  |
