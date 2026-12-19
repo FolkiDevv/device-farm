@@ -136,6 +136,9 @@ nodes:
   is a whole day; equal `from` and `to` are rejected.
 - Windows that touch or overlap join into one opening: `mon-sun 00:00-24:00` never closes, and
   a night window ending at `07:30` followed by a day window starting at `07:30` has no gap.
+- Every opening, after joining, must last longer than `close_margin`; otherwise the node would
+  only ever be `closing` there and never take a lease, so the file is rejected. Lengths are
+  wall-clock lengths: on a daylight saving change one occurrence may be an hour shorter.
 - Daylight saving changes follow the usual rule: a time skipped by a gap moves forward by the
   gap's length (`02:30` becomes `03:30` on the spring change), and a time that occurs twice
   means its first occurrence.

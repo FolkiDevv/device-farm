@@ -182,6 +182,103 @@ impl Window {
     }
 }
 
+const DAY_SECS: i64 = 86_400;
+const WEEK_SECS: i64 = 7 * DAY_SECS;
+
+/// A node's openings over one week, in wall-clock seconds from Monday
+/// 00:00, with touching and overlapping windows joined (also across the
+/// end of the week). `None` when the node is open the whole week.
+fn weekly_openings(windows: &[Window]) -> Option<Vec<(i64, i64)>> {
+    let secs = |time: Time| {
+        i64::from(time.hour()) * 3600 + i64::from(time.minute()) * 60 + i64::from(time.second())
+    };
+    let mut spans: Vec<(i64, i64)> = Vec::new();
+    for window in windows {
+        let from = secs(window.from);
+        let length = match window.to {
+            None => DAY_SECS - from,
+            Some(to) if secs(to) > from => secs(to) - from,
+            Some(to) => DAY_SECS - from + secs(to),
+        };
+        for (day, _) in window.days.iter().enumerate().filter(|(_, on)| **on) {
+            let start = i64::try_from(day).unwrap_or(0) * DAY_SECS + from;
+            spans.push((start, start + length));
+        }
+    }
+    spans.sort_unstable();
+    let mut joined: Vec<(i64, i64)> = Vec::new();
+    for (start, end) in spans {
+        match joined.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => joined.push((start, end)),
+        }
+    }
+    // An opening that runs past Sunday midnight joins Monday's first one.
+    if joined.len() > 1
+        && let (Some(&first), Some(last)) = (joined.first(), joined.last())
+        && last.1 >= first.0 + WEEK_SECS
+    {
+        let end = last.1.max(first.1 + WEEK_SECS);
+        joined.remove(0);
+        if let Some(last) = joined.last_mut() {
+            last.1 = end;
+        }
+    }
+    if joined.iter().any(|(start, end)| end - start >= WEEK_SECS) {
+        return None;
+    }
+    Some(joined)
+}
+
+/// Rejects openings no longer than `close_margin`: such a node would be
+/// `closing` all through them and never take a lease, while its next
+/// opening time promised otherwise.
+fn check_margin(name: &str, windows: &[Window], close_margin: Duration) -> Result<(), String> {
+    let margin = i64::try_from(close_margin.as_secs()).unwrap_or(i64::MAX);
+    if margin == 0 {
+        return Ok(());
+    }
+    for (start, end) in weekly_openings(windows).into_iter().flatten() {
+        if end - start <= margin {
+            let at = start.rem_euclid(WEEK_SECS);
+            let day = DAY_NAMES
+                .get(usize::try_from(at / DAY_SECS).unwrap_or(0))
+                .copied()
+                .unwrap_or("mon");
+            let clock = at % DAY_SECS;
+            return Err(format!(
+                "node {name}: the opening from {day} {:02}:{:02} lasts {}, not longer than \
+                 close_margin ({}), so the node would never take a lease; lengthen the window \
+                 or shorten close_margin",
+                clock / 3600,
+                clock % 3600 / 60,
+                human(end - start),
+                human(margin),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Seconds as `1h 30m`, `45m` or `20s`.
+fn human(secs: i64) -> String {
+    let parts = [
+        (secs / 3600, "h"),
+        (secs % 3600 / 60, "m"),
+        (secs % 60, "s"),
+    ];
+    let text: Vec<String> = parts
+        .iter()
+        .filter(|(value, _)| *value > 0)
+        .map(|(value, unit)| format!("{value}{unit}"))
+        .collect();
+    if text.is_empty() {
+        "0s".to_owned()
+    } else {
+        text.join(" ")
+    }
+}
+
 /// A node name as Nomad reports it: short and printable.
 pub(super) fn is_node_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= 64 && name.chars().all(|c| c.is_ascii_graphic())
@@ -223,6 +320,7 @@ impl Schedule {
                         .map_err(|error| format!("node {name}, window {}: {error}", index + 1))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
+            check_margin(name, &windows, close_margin)?;
             nodes.insert(name.clone(), windows);
         }
         Ok(Self {
@@ -690,5 +788,67 @@ nodes:
         assert_eq!(OpenTimes::always(now).closes_after(now), None);
         assert!(!OpenTimes::never(now).is_open(now));
         assert_eq!(OpenTimes::never(now).opens_after(now), None);
+    }
+
+    fn with_margin(margin: &str, windows: &str) -> Result<Schedule, String> {
+        Schedule::parse(&format!(
+            "timezone: UTC\nclose_margin: {margin}\ngrace: 0s\nnodes:\n  a:\n    windows:\n{windows}"
+        ))
+    }
+
+    #[test]
+    fn openings_must_outlast_the_close_margin() {
+        let error = with_margin(
+            "30m",
+            "      - { days: mon, from: \"10:00\", to: \"10:30\" }\n",
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("node a") && error.contains("mon 10:00") && error.contains("30m"),
+            "{error}"
+        );
+        with_margin(
+            "30m",
+            "      - { days: mon, from: \"10:00\", to: \"10:31\" }\n",
+        )
+        .unwrap();
+
+        // Joined windows count as one opening, also through midnight and
+        // across the end of the week.
+        with_margin(
+            "30m",
+            "      - { days: mon, from: \"23:45\", to: \"24:00\" }\n      - { days: tue, from: \"00:00\", to: \"00:20\" }\n",
+        )
+        .unwrap();
+        let error = with_margin(
+            "30m",
+            "      - { days: sun, from: \"23:50\", to: \"24:00\" }\n      - { days: mon, from: \"00:00\", to: \"00:15\" }\n",
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("sun 23:50") && error.contains("25m"),
+            "{error}"
+        );
+        with_margin(
+            "30m",
+            "      - { days: sun, from: \"23:50\", to: \"00:30\" }\n",
+        )
+        .unwrap();
+
+        // Round the clock and never are fine with any margin; so is no margin.
+        with_margin(
+            "6h",
+            "      - { days: mon-sun, from: \"00:00\", to: \"24:00\" }\n",
+        )
+        .unwrap();
+        Schedule::parse(
+            "timezone: UTC\nclose_margin: 6h\ngrace: 0s\nnodes:\n  a:\n    windows: []\n",
+        )
+        .unwrap();
+        with_margin(
+            "0s",
+            "      - { days: mon, from: \"10:00\", to: \"10:01\" }\n",
+        )
+        .unwrap();
     }
 }
