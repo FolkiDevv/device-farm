@@ -143,8 +143,10 @@ fn glob(pattern: &str, value: &str) -> bool {
 
 impl Placement {
     /// Whether the job could be placed on `node` if it were open and had
-    /// room.
-    pub(crate) fn allows(&self, node: &Node) -> bool {
+    /// room. A node that is not `up` keeps the driver health it last
+    /// reported, which says nothing about when it returns, so only a
+    /// driver's presence counts there.
+    pub(crate) fn allows(&self, node: &Node, up: bool) -> bool {
         let datacenter = self.datacenters.is_empty()
             || self
                 .datacenters
@@ -157,7 +159,7 @@ impl Placement {
         let drivers = self.drivers.iter().all(|driver| {
             node.drivers
                 .get(driver)
-                .is_some_and(|info| info.detected && info.healthy)
+                .is_some_and(|info| info.detected && (info.healthy || !up))
         });
         datacenter
             && pool
@@ -298,59 +300,63 @@ mod tests {
         let placement = placement(&job);
         assert_eq!(placement.constraints.len(), 3);
         assert_eq!(placement.drivers, ["docker"]);
-        assert!(placement.allows(&node()));
+        assert!(placement.allows(&node(), true));
     }
 
     #[test]
     fn equality_and_missing_attributes() {
         let ok = with_constraints(&[constraint("${node.class}", "=", "big")]);
-        assert!(placement(&ok).allows(&node()));
+        assert!(placement(&ok).allows(&node(), true));
         let other = with_constraints(&[constraint("${node.class}", "=", "small")]);
-        assert!(!placement(&other).allows(&node()));
+        assert!(!placement(&other).allows(&node(), true));
         let missing = with_constraints(&[constraint("${attr.nope}", "=", "x")]);
-        assert!(!placement(&missing).allows(&node()));
+        assert!(!placement(&missing).allows(&node(), true));
         let not_missing = with_constraints(&[constraint("${attr.nope}", "!=", "x")]);
-        assert!(placement(&not_missing).allows(&node()));
+        assert!(placement(&not_missing).allows(&node(), true));
         let meta = with_constraints(&[constraint("${meta.farm_address}", "is_set", "")]);
-        assert!(placement(&meta).allows(&node()));
+        assert!(placement(&meta).allows(&node(), true));
         let unset = with_constraints(&[constraint("${meta.gpu}", "is_not_set", "")]);
-        assert!(placement(&unset).allows(&node()));
+        assert!(placement(&unset).allows(&node(), true));
     }
 
     #[test]
     fn ordering_and_sets() {
         let more = with_constraints(&[constraint("${attr.cpu.numcores}", ">=", "16")]);
-        assert!(!placement(&more).allows(&node()), "8 < 16 as numbers");
+        assert!(!placement(&more).allows(&node(), true), "8 < 16 as numbers");
         let fewer = with_constraints(&[constraint("${attr.cpu.numcores}", "<", "16")]);
-        assert!(placement(&fewer).allows(&node()));
+        assert!(placement(&fewer).allows(&node(), true));
         let all = with_constraints(&[constraint("${attr.tags}", "set_contains", "gpu,kvm")]);
-        assert!(placement(&all).allows(&node()));
+        assert!(placement(&all).allows(&node(), true));
         let any = with_constraints(&[constraint("${attr.tags}", "set_contains_any", "tpu,gpu")]);
-        assert!(placement(&any).allows(&node()));
+        assert!(placement(&any).allows(&node(), true));
         let none = with_constraints(&[constraint("${attr.tags}", "set_contains", "tpu")]);
-        assert!(!placement(&none).allows(&node()));
+        assert!(!placement(&none).allows(&node(), true));
     }
 
     #[test]
     fn unknown_rules_allow() {
         let regexp = with_constraints(&[constraint("${attr.kernel.name}", "regexp", "^win")]);
-        assert!(placement(&regexp).allows(&node()));
+        assert!(placement(&regexp).allows(&node(), true));
         let target = with_constraints(&[constraint("${node.region}", "=", "x")]);
-        assert!(placement(&target).allows(&node()));
+        assert!(placement(&target).allows(&node(), true));
     }
 
     #[test]
     fn drivers_datacenters_and_pools() {
         let raw = json!({ "TaskGroups": [{ "Tasks": [{ "Driver": "raw_exec" }] }] });
-        assert!(!placement(&raw).allows(&node()), "unhealthy driver");
+        assert!(!placement(&raw).allows(&node(), true), "unhealthy driver");
+        assert!(
+            placement(&raw).allows(&node(), false),
+            "a down node's driver health is stale"
+        );
         let qemu = json!({ "TaskGroups": [{ "Tasks": [{ "Driver": "qemu" }] }] });
-        assert!(!placement(&qemu).allows(&node()), "missing driver");
+        assert!(!placement(&qemu).allows(&node(), true), "missing driver");
         let dc = json!({ "Datacenters": ["home-*"], "TaskGroups": [] });
-        assert!(!placement(&dc).allows(&node()));
+        assert!(!placement(&dc).allows(&node(), true));
         let pool = json!({ "NodePool": "gpu", "TaskGroups": [] });
-        assert!(!placement(&pool).allows(&node()));
+        assert!(!placement(&pool).allows(&node(), true));
         let default_pool = json!({ "NodePool": "default", "TaskGroups": [] });
-        assert!(placement(&default_pool).allows(&node()));
+        assert!(placement(&default_pool).allows(&node(), true));
     }
 
     #[test]

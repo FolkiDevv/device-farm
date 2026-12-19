@@ -1337,6 +1337,11 @@ plugin "raw_exec" {{
                 waiting["message"].as_str().unwrap().contains("lossy"),
                 "{waiting:#}"
             );
+            // It stays so: Nomad keeps the down node's driver record, and a
+            // stale one never turns this into "no matching node".
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            let still = farm.call("get_lease", json!({ "lease_id": next })).await;
+            assert_eq!(still["reason"], "node_down", "{still:#}");
 
             let status = farm.call("farm_status", json!({})).await;
             let lossy = status["nodes"]

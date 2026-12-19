@@ -316,7 +316,7 @@ fn queue_reason(facts: &LeaseFacts<'_>) -> (Reason, String, Option<Timestamp>) {
             facts.template.is_none_or(|template| {
                 node.details
                     .as_ref()
-                    .is_none_or(|details| template.placement.allows(details))
+                    .is_none_or(|details| template.placement.allows(details, node.up))
             })
         })
         .collect();
@@ -1157,6 +1157,34 @@ mod tests {
         let (view, _) = case.run();
         assert_eq!(view.reason, Some(Reason::NoMatchingNode));
         assert_eq!(view.next_open_at, None);
+    }
+
+    #[test]
+    fn a_down_node_with_a_stale_unhealthy_driver_is_still_down() {
+        let mut case = Case::new();
+        case.template.placement = Placement::from_job(&serde_json::json!({
+            "TaskGroups": [{ "Tasks": [{ "Driver": "docker" }] }],
+        }));
+        case.placement = Some(nothing_evaluated());
+        let mut down = node("node-a", false, true);
+        let mut record = details("node-a", "small");
+        if let Some(docker) = record.drivers.get_mut("docker") {
+            docker.healthy = false;
+        }
+        down.details = Some(record);
+        case.nodes = vec![down];
+        let (view, _) = case.run();
+        assert_eq!(view.reason, Some(Reason::NodeDown), "{}", view.message);
+
+        // Up with an unhealthy driver, it cannot run the device.
+        case.nodes[0].up = true;
+        let (view, _) = case.run();
+        assert_eq!(
+            view.reason,
+            Some(Reason::NoMatchingNode),
+            "{}",
+            view.message
+        );
     }
 
     #[test]
