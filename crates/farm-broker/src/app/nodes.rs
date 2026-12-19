@@ -418,6 +418,35 @@ impl NodeView {
     }
 }
 
+/// What `resume` does with a node's stored override.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Resume {
+    /// Nothing stored, or nothing to change.
+    Keep,
+    /// Store this override instead.
+    Replace(Override),
+    /// Drop the stored override.
+    Delete,
+}
+
+/// Returns a node to its schedule at `now`. Ending an owner's opening early
+/// is like its time running out now, so it is kept with `until = now`:
+/// leases get the grace from that moment, as after any opening. An opening
+/// that already lapsed is kept as it is, for the grace after its end. A
+/// close is dropped: the schedule's deadline for leases is never earlier
+/// than a close's (see [`timing`]).
+pub(super) fn resume(stored: Option<&Override>, now: Timestamp) -> Resume {
+    match stored {
+        None => Resume::Keep,
+        Some(o) if o.open && o.active(now) => Resume::Replace(Override {
+            until: Some(now),
+            ..o.clone()
+        }),
+        Some(o) if o.open => Resume::Keep,
+        Some(_) => Resume::Delete,
+    }
+}
+
 /// What the broker must change in Nomad for a node.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct NodeFix {
@@ -700,6 +729,38 @@ mod tests {
         assert_eq!(lapsed.state, NodeState::Closed);
         assert_eq!(lapsed.control, Control::Schedule);
         assert_eq!(lapsed.leases_end_at, Some(at("14:10")));
+    }
+
+    #[test]
+    fn resume_keeps_the_grace_of_an_opening() {
+        // Window 10:00-12:00, opened until 14:00: leases end at 14:10.
+        let open = manual(true, Some(at("14:00")), at("12:30"));
+        let stored = |resume: Resume| match resume {
+            Resume::Keep => Some(open.clone()),
+            Resume::Replace(o) => Some(o),
+            Resume::Delete => None,
+        };
+
+        // Resumed during the opening: it ends now, leases get the grace.
+        let early = stored(resume(Some(&open), at("13:00")));
+        assert_eq!(early.as_ref().and_then(|o| o.until), Some(at("13:00")));
+        assert_eq!(
+            scheduled(at("13:01"), early.as_ref()).leases_end_at,
+            Some(at("13:10"))
+        );
+
+        // Resumed after it lapsed, during its grace: nothing changes.
+        assert_eq!(resume(Some(&open), at("14:03")), Resume::Keep);
+        let late = stored(resume(Some(&open), at("14:03")));
+        assert_eq!(
+            scheduled(at("14:03"), late.as_ref()).leases_end_at,
+            Some(at("14:10"))
+        );
+
+        // A pause is dropped; nothing stored stays nothing.
+        let pause = manual(false, Some(at("11:00")), at("10:30"));
+        assert_eq!(resume(Some(&pause), at("10:40")), Resume::Delete);
+        assert_eq!(resume(None, at("10:40")), Resume::Keep);
     }
 
     #[test]

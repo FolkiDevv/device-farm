@@ -184,7 +184,9 @@ schedule again.
   the node closes as at the end of a window: `close_margin` before, `grace` after, counted from
   the end of the opening. An opening that runs into a window joins it.
 - `farm node resume` drops a command early. Ending an opening this way counts as its end: leases
-  on a node the schedule keeps closed get the grace from that moment.
+  on a node the schedule keeps closed get the grace from that moment. An opening that already
+  ran out is left as it is, so its leases keep the grace from its end. Dropping a pause gives
+  leases the schedule's deadline, which is never earlier than the pause's.
 
 A command lives in a Nomad variable under `farm/nodes/`, and everything else follows from the
 schedule and the clock. A broker restart at any moment therefore loses no command and stops no

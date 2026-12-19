@@ -19,7 +19,9 @@ use crate::app::duration::{add, parse_duration};
 use crate::app::lease::{
     self, Action, LeaseFacts, LeaseRecord, LeaseState, LeaseView, RECORD_PREFIX, Reason,
 };
-use crate::app::nodes::{self, Hours, NodeFix, NodeView, Override, Rules, node_fix, override_path};
+use crate::app::nodes::{
+    self, Hours, NodeFix, NodeView, Override, Resume, Rules, node_fix, override_path,
+};
 use crate::app::nomad::{
     AllocStub, JobStub, NodeStub, Nomad, NomadConfig, NomadError, PlacementFailure, VariableStub,
 };
@@ -845,21 +847,16 @@ impl Broker {
             .variable(&path)
             .await?
             .and_then(|var| Override::from_items(&var.items).map(|o| (o, var.modify_index)));
-        match stored {
-            // Ending an opening early is like its time running out now:
-            // leases on the node get the grace from now, not from the end
-            // of the last window. The lapsed override is deleted after it.
-            Some((o, index)) if o.open && o.active(now) => {
-                let ended = Override {
-                    until: Some(now),
-                    ..o
-                };
+        let index = stored.as_ref().map_or(0, |(_, index)| *index);
+        match nodes::resume(stored.as_ref().map(|(o, _)| o), now) {
+            Resume::Keep => {}
+            Resume::Replace(ended) => {
                 self.inner
                     .nomad
                     .put_variable(&path, &ended.to_items(), index)
                     .await?;
             }
-            _ => self.inner.nomad.delete_variable(&path).await?,
+            Resume::Delete => self.inner.nomad.delete_variable(&path).await?,
         }
         if self.inner.schedule.is_none() {
             self.inner.nomad.set_eligibility(&node_id, true).await?;
