@@ -1,0 +1,16 @@
+/target/
+
+# Real deployment configuration never lives in this repository. Examples are
+# committed as `*.example.*` with fictional values; their real counterparts are
+# ignored here.
+.env
+.env.*
+!.env.example
+*.local.*
+schedule.yaml
+!*.example.yaml
+
+# Keys and tokens.
+*.pem
+*.key
+*.token

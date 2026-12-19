@@ -1,0 +1,40 @@
+# cargo-deny: advisories, licenses, bans and sources for the whole graph.
+# Run locally with `cargo deny check`.
+
+[graph]
+all-features = true
+
+[advisories]
+# Every advisory fails the check; an exception goes here with the reason.
+ignore = []
+
+[licenses]
+# Permissive licenses only. Add a license here when a dependency needs it.
+allow = [
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "MIT",
+  "Unicode-3.0",
+  "Zlib",
+]
+confidence-threshold = 0.93
+# The allow list is a policy, not an inventory: an unused entry is fine.
+unused-allowed-license = "allow"
+
+[licenses.private]
+# Workspace crates are unpublished and carry the project license.
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
