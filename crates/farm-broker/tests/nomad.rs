@@ -39,6 +39,17 @@ mod farm {
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
         }
 
+        /// How many templates ship in jobs/: the broker under test loads them all.
+        pub(super) fn shipped_templates() -> usize {
+            std::fs::read_dir(repo_root().join("jobs"))
+                .unwrap()
+                .filter(|entry| {
+                    let name = entry.as_ref().unwrap().file_name();
+                    name.to_str().unwrap().ends_with(".nomad.hcl")
+                })
+                .count()
+        }
+
         /// A port free for both TCP and UDP: serf needs both, and some systems
         /// reserve UDP ports that TCP still hands out.
         fn free_port() -> u16 {
@@ -865,6 +876,7 @@ plugin "raw_exec" {{
 
         use super::support::{
             AGENT_TOKEN, BrokerOptions, ClusterOptions, Farm, OWNER_TOKEN, answers,
+            shipped_templates,
         };
 
         /// The lease secret, the last word of the fake device's hint, goes to
@@ -898,7 +910,7 @@ plugin "raw_exec" {{
                 .iter()
                 .map(|d| d["device"].as_str().unwrap())
                 .collect();
-            for device in ["fake", "android", "android-tv", "linux-desktop"] {
+            for device in ["fake", "android", "android-tv", "linux-desktop", "windows"] {
                 assert!(devices.contains(&device), "{device}: {status:#}");
             }
             assert_eq!(status["nodes"][0]["up"], true);
@@ -1142,7 +1154,7 @@ plugin "raw_exec" {{
             // The fake device and every shipped template, each once.
             assert_eq!(
                 status["device_types"].as_array().unwrap().len(),
-                4,
+                shipped_templates() + 1,
                 "{status:#}"
             );
             farm.stop().await;
