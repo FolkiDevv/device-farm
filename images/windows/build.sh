@@ -172,6 +172,16 @@ install_screen() {
         "then on your machine: ssh -L 5900:$home/farm-windows-vnc.sock $who@<node>" \
         "and VNC to 127.0.0.1:5900"
 }
+# The end of the install's log: the job, and its log with it, goes once the
+# script exits.
+install_tail() {
+    local stream
+    for stream in stdout stderr; do
+        log "last lines of the install's $stream:"
+        cat "$data_dir/alloc/$1/alloc/logs/install.$stream."* 2>/dev/null |
+            sed 's/\x1b\[[0-9;]*m//g' | tr -d '\r' | tail -n 15 >&2 || :
+    done
+}
 capture_done() { [ -f "$data_dir/alloc/$1/alloc/capture/done" ]; }
 
 if $resume; then
@@ -195,15 +205,14 @@ else
     storage=$data_dir/alloc/$alloc/install/local/storage
 
     code=$(cat "$storage/farm-exit")
-    [ "$code" = 0 ] ||
-        die "dockur exited with code $code: nomad alloc logs -namespace $namespace $alloc install"
+    [ "$code" = 0 ] || { install_tail "$alloc"; die "dockur exited with code $code"; }
     # setup.ps1's line on the serial console, which is the task's stdout.
     status=$(cat "$data_dir/alloc/$alloc/alloc/logs/install.stdout."* | tr -d '\r' |
         grep -ao 'farm-setup: .*' | tail -n 1 || :)
     case $status in
         'farm-setup: ok') log "oem/setup.ps1 configured Windows" ;;
         'farm-setup: failed: '*) die "oem/setup.ps1 failed: ${status#farm-setup: failed: }" ;;
-        *) die "oem/setup.ps1 did not report: nomad alloc logs -namespace $namespace $alloc install" ;;
+        *) install_tail "$alloc"; die "oem/setup.ps1 did not report" ;;
     esac
     for file in data.qcow2 windows.rom windows.vars windows.mac; do
         [ -f "$storage/$file" ] || die "no $file in $storage"
