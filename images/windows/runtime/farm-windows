@@ -177,19 +177,23 @@ if $restore; then
     log "state loaded after $(elapsed)"
 fi
 
+ssh_opts=(-i "$image_dir/admin_key" -p 22 -o BatchMode=yes -o StrictHostKeyChecking=no
+    -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ControlPath="$run_dir/ssh.sock")
+
 guest() {
-    ssh -i "$image_dir/admin_key" -p 22 -o BatchMode=yes \
-        -o ConnectTimeout="${connect_timeout:-5}" -o StrictHostKeyChecking=no \
-        -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
-        "$user@127.0.0.1" "$@"
+    ssh "${ssh_opts[@]}" -o ConnectTimeout=5 "$user@127.0.0.1" "$@"
+}
+
+# Controls the shared connection: ssh options, then the guest.
+master() {
+    ssh "${ssh_opts[@]}" "$@" "$user@127.0.0.1"
 }
 
 # Runs PowerShell statements in the guest, joined into one line: the image's
 # sshd hands commands to PowerShell (oem/setup.ps1). Stops at the first error.
-# A busy guest (Defender scanning after a resume) can take seconds to answer.
 powershell() {
     local IFS=';'
-    connect_timeout=60 guest "\$ErrorActionPreference = 'Stop';$*"
+    guest "\$ErrorActionPreference = 'Stop';$*"
 }
 
 deadline=$((SECONDS + ssh_timeout))
@@ -219,19 +223,26 @@ if [ "$mode" = capture ]; then
     exec sleep infinity
 fi
 
-# The lease password, for SSH, Remote Desktop and the console's automatic
-# sign-in after a reboot. And the time, in UTC like the VM's clock: a resumed
-# VM wakes at the time it was saved. PowerShell adds its own age to the time
-# sent, which covers a slow start.
+# One connection for the setup, open before the time is read, so that the
+# handshake does not delay the clock. A busy guest (Defender scanning after a
+# resume) can take seconds to answer.
+master -o ConnectTimeout=60 -o ControlMaster=yes -o ControlPersist=60 -fN ||
+    die "no SSH session for the setup"
+
+# The time first, in UTC like the VM's clock (a resumed VM wakes at the time
+# it was saved; PowerShell adds its own age to the time sent). Then the lease
+# password, for SSH, Remote Desktop and the console's automatic sign-in after
+# a reboot.
 winlogon='HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
 powershell \
-    "\$p = ConvertTo-SecureString '$password' -AsPlainText -Force" \
-    "Set-LocalUser -Name '$user' -Password \$p" \
-    "Set-ItemProperty -Path '$winlogon' -Name DefaultPassword -Value '$password'" \
     "Set-TimeZone -Id 'UTC'" \
     "\$now = [DateTimeOffset]::FromUnixTimeMilliseconds($(date +%s%3N)).UtcDateTime" \
     "Set-Date -Date (\$now + ((Get-Date) - (Get-Process -Id \$PID).StartTime)) | Out-Null" \
+    "\$p = ConvertTo-SecureString '$password' -AsPlainText -Force" \
+    "Set-LocalUser -Name '$user' -Password \$p" \
+    "Set-ItemProperty -Path '$winlogon' -Name DefaultPassword -Value '$password'" \
     >/dev/null || die "could not set the lease password"
+master -O exit 2>/dev/null || :
 
 touch "$run_dir/ready"
 log "ready after $(elapsed)"
