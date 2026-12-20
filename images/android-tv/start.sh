@@ -1,7 +1,8 @@
 #!/bin/bash
 # Starts the Android TV emulator and everything around it, then waits. When
-# any part exits, the container exits: devices are disposable, and the farm
-# ends the lease rather than restart a half-working device.
+# the emulator or the screen exits, the container exits: devices are
+# disposable, and the farm ends the lease rather than restart a half-working
+# device.
 #
 # Environment:
 #   WEB_VNC                   "true" (default) for a screen served over noVNC
@@ -39,21 +40,44 @@ if [ "$(id -u)" = 0 ]; then
         env HOME=/home/android USER=android "$0" "$@"
 fi
 
+# adb commands in this script talk to the server over TCP. A server address
+# other than "localhost" also keeps the client from starting a server of its
+# own (which would listen on the loopback interface only) while the real one
+# is down.
+export ADB_SERVER_SOCKET=tcp:127.0.0.1:5037
+
 pids=()
 stop() {
     trap - TERM INT
     # Let the emulator close its disk images, then take the rest down.
     adb -s emulator-5554 emu kill >/dev/null 2>&1 || true
     sleep 3
-    kill "${pids[@]}" 2>/dev/null || true
+    kill "${pids[@]}" "$adb_server" 2>/dev/null || true
+    adb kill-server >/dev/null 2>&1 || true
     wait || true
     exit "${1:-0}"
 }
 trap "stop 0" TERM INT
 
-# The server makes its key on first start; the emulator hands that key to
-# the device at boot, so the server has to come first.
-adb -a start-server
+# Any client can stop the server (adb kill-server, or an adb of another
+# version, which replaces the server with its own). It comes back within a
+# second, finds the running emulator, and the device still trusts it: the
+# key in ~/.android stays the same.
+(
+    trap - TERM INT
+    while :; do
+        env -u ADB_SERVER_SOCKET adb -a nodaemon server || true
+        echo "adb server exited; starting it again" >&2
+        sleep 1
+    done
+) &
+adb_server=$!
+# The server makes its key on first start; the emulator hands that key to the
+# device at boot, so the server has to come first.
+for _ in $(seq 100); do
+    adb version >/dev/null 2>&1 && adb devices >/dev/null 2>&1 && break
+    sleep 0.1
+done
 
 window_args=(-no-window)
 if [ "${WEB_VNC:-true}" = true ]; then

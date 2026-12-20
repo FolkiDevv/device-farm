@@ -85,7 +85,7 @@ job "android-tv" {
     farm_preference    = "${var.preference}"
     farm_description   = "Android 14 TV emulator (x86, 1080p)${var.vnc ? "" : ", no screen"}"
     farm_endpoints     = var.vnc ? "adb,vnc" : "adb"
-    farm_hint_adb      = "export ADB_SERVER_SOCKET=tcp:{address}, then adb as usual (adb install, adb shell); not adb connect"
+    farm_hint_adb      = "export ADB_SERVER_SOCKET=tcp:{address}, then adb as usual (adb install, adb shell); not adb connect. Use an adb of the same server version (platform-tools 37): another version, like adb kill-server, restarts the device's adb server and drops running adb commands"
     farm_hint_vnc      = "open http://{address}/?autoconnect=true in a browser (noVNC); user android, password {alloc_id}"
     farm_ready         = "exec"
     farm_ready_task    = "emulator"
