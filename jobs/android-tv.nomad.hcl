@@ -1,6 +1,13 @@
-# Android TV emulator in a Docker container on a Linux x86_64 node with KVM.
-# The image is built from images/android-tv: Android 14 TV (the newest Android
-# TV system image Google publishes for x86), 1080p.
+# Android TV emulator in a Docker container on a Linux x86_64 node with KVM:
+# Android 14 TV (the newest Android TV system image Google publishes for x86),
+# 1080p.
+#
+# Image: built on each node with images/android-tv/build.sh, never pulled.
+# The Android SDK license does not allow publishing it (see README). With a
+# localhost/ name and a tag other than "latest", Nomad's Docker driver uses
+# the local image as it is; a node without it fails the lease at once. Keep
+# Nomad's image garbage collection off on such nodes, or it deletes the image
+# after the last lease.
 #
 # adb: the TV system image is a release build that requires adb
 # authorization, and the emulator authorizes only the adb server running next
@@ -16,8 +23,8 @@
 
 variable "image" {
   type        = string
-  description = "Emulator image built from images/android-tv. Pin a release tag or digest in the deployment."
-  default     = "ghcr.io/folkidevv/device-farm-android-tv:latest"
+  description = "Emulator image built on the node with images/android-tv/build.sh: a localhost/ name, never a \"latest\" tag."
+  default     = "localhost/device-farm-android-tv:local"
 }
 
 variable "vnc" {
@@ -46,8 +53,8 @@ variable "cpu" {
 
 variable "boot_timeout" {
   type        = string
-  description = "Longest time from placement (image pull included) to a booted device."
-  default     = "15m"
+  description = "Longest time from placement to a booted device."
+  default     = "5m"
 }
 
 variable "node_class" {
@@ -135,11 +142,9 @@ job "android-tv" {
       driver = "docker"
 
       config {
+        # Built on the node: never pulled (see the top of this file).
         image = var.image
-        # Several GB: Docker's default of 5 minutes fails the first lease on a
-        # node without the image. boot_timeout bounds the whole start anyway.
-        image_pull_timeout = "30m"
-        ports              = var.vnc ? ["adb", "vnc"] : ["adb"]
+        ports = var.vnc ? ["adb", "vnc"] : ["adb"]
         devices = [
           {
             host_path      = "/dev/kvm"

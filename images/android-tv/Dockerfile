@@ -3,6 +3,12 @@
 # Android TV emulator for the `android-tv` template: the Android emulator, an
 # Android TV system image, adb, and a screen served over noVNC.
 #
+# Build it with build.sh on the node that runs it. The emulator,
+# platform-tools and the system image come under the Android Software
+# Development Kit License Agreement, which does not allow redistributing
+# them, so this image is never published: whoever builds it downloads them
+# from Google and accepts that license (ACCEPT_ANDROID_SDK_LICENSE=yes).
+#
 # Every download is pinned by version and SHA-256. To update, take the new
 # archive names from Google's repository manifests
 # (https://dl.google.com/android/repository/repository2-3.xml for the emulator
@@ -13,6 +19,13 @@
 ARG DEBIAN_IMAGE=debian:trixie-slim@sha256:353279db7fe205451ab3aaf24621c31ce51c344b72fc8a1e9e8003dc03833747
 
 FROM ${DEBIAN_IMAGE} AS sdk
+ARG ACCEPT_ANDROID_SDK_LICENSE=no
+RUN if [ "$ACCEPT_ANDROID_SDK_LICENSE" != yes ]; then \
+        echo "The Android SDK components are licensed under" \
+            "https://developer.android.com/studio/terms; read it, then build" \
+            "with --build-arg ACCEPT_ANDROID_SDK_LICENSE=yes (build.sh does)." >&2; \
+        exit 1; \
+    fi
 # Emulator 37.3.10 (stable channel).
 ARG EMULATOR_ZIP=emulator-linux_x64-16970787.zip
 ARG EMULATOR_SHA256=a4405349d8a9c52136ab7861e5331dc40e85574bd91cb8889a298a2ff4c52e26

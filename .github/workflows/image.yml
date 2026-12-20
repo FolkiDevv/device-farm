@@ -5,6 +5,10 @@ name: Image
 # ghcr.io/<owner>/<repo>-<device>. Publishing happens only for version tags
 # (`v1.2.3`) and manual runs; pull requests that touch an image only build it.
 #
+# The Android TV image is only ever built here, to check it: it bundles Android
+# SDK components whose license does not allow redistributing them, so nodes
+# build their own (images/android-tv/build.sh).
+#
 # Actions in this job can write packages: they are pinned by commit.
 
 on:
@@ -27,7 +31,7 @@ concurrency:
 
 jobs:
   image:
-    name: Build and publish ${{ matrix.name }}
+    name: ${{ matrix.publish && 'Build and publish' || 'Build' }} ${{ matrix.name }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -40,18 +44,22 @@ jobs:
             context: .
             suffix: ""
             cache: true
+            publish: true
           - name: android-tv
             context: images/android-tv
             suffix: -android-tv
-            # The layers are downloads from Google, about 10 GB unpacked: a
-            # cache would cost more than fetching them again.
+            # Never published, nor cached: the layers hold Android SDK
+            # components (and are about 10 GB unpacked).
             cache: false
+            publish: false
+            build-args: ACCEPT_ANDROID_SDK_LICENSE=yes
           - name: linux-desktop
             context: images/linux-desktop
             suffix: -linux-desktop
             cache: true
+            publish: true
     env:
-      PUBLISH: ${{ github.event_name != 'pull_request' }}
+      PUBLISH: ${{ github.event_name != 'pull_request' && matrix.publish }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Make room for a large image
@@ -80,6 +88,7 @@ jobs:
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: ${{ matrix.context }}
+          build-args: ${{ matrix.build-args }}
           platforms: linux/amd64
           push: ${{ env.PUBLISH == 'true' }}
           tags: ${{ steps.meta.outputs.tags }}
