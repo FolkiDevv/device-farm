@@ -140,6 +140,8 @@ job "windows" {
         image      = "${meta.farm_windows_image}"
         ports      = ["ssh", "rdp"]
         force_pull = false
+        # QEMU needs /dev/kvm, no capabilities.
+        cap_drop = ["all"]
         devices = [
           {
             host_path      = "/dev/kvm"

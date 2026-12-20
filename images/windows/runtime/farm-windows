@@ -119,6 +119,8 @@ args=(
     # A new generation ID at every start: Windows reseeds its random number
     # generator when it changes, so resumed copies of one VM do not share it.
     -device vmgenid,guid=auto
+    # No new processes or privileges for QEMU once it runs.
+    -sandbox on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny
 )
 $restore && args+=(-incoming defer)
 

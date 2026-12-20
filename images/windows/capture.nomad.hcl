@@ -72,6 +72,7 @@ job "windows-image-capture" {
         image      = var.image
         force_pull = false
         args       = ["capture", "/alloc/capture"]
+        cap_drop   = ["all"]
         devices = [
           {
             host_path      = "/dev/kvm"
