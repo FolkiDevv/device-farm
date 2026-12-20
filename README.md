@@ -269,11 +269,14 @@ cargo install --locked --path crates/farm-cli
 ```
 
 It reads the broker's address from `FARM_URL` and the owner token from `FARM_OWNER_TOKEN` (or a
-file named by `FARM_OWNER_TOKEN_FILE`):
+file named by `FARM_OWNER_TOKEN_FILE`). It trusts the system's certificate authorities; for a
+broker whose certificate comes from a private CA, `FARM_CA_FILE` names a PEM file with that CA,
+trusted in addition. It honours `HTTPS_PROXY` and `NO_PROXY`:
 
 ```sh
 export FARM_URL=https://farm.example.com
 export FARM_OWNER_TOKEN_FILE=~/.config/farm/owner.token
+export FARM_CA_FILE=~/.config/farm/ca.pem   # only for a private CA
 
 farm nodes                                  # every node: up, state, who decides, next change
 farm nodes --json                           # the broker's status as JSON

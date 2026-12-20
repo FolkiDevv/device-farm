@@ -87,6 +87,18 @@ impl Client {
     ///
     /// When `base` is not an http(s) URL or the HTTP client cannot be built.
     pub fn new(base: &str, token: &str) -> Result<Self, ClientError> {
+        Self::with_roots(base, token, None)
+    }
+
+    /// Like [`Client::new`], and also trusts the CA certificates in
+    /// `ca_pem` (PEM), on top of the system's: for a broker whose
+    /// certificate comes from a private CA.
+    ///
+    /// # Errors
+    ///
+    /// When `base` is not an http(s) URL, `ca_pem` holds no readable
+    /// certificate, or the HTTP client cannot be built.
+    pub fn with_roots(base: &str, token: &str, ca_pem: Option<&[u8]>) -> Result<Self, ClientError> {
         let mut base = Url::parse(base.trim())
             .map_err(|error| ClientError::Invalid(format!("broker URL {base:?}: {error}")))?;
         if !matches!(base.scheme(), "http" | "https") {
@@ -98,7 +110,18 @@ impl Client {
             let path = format!("{}/", base.path());
             base.set_path(&path);
         }
-        let http = reqwest::Client::builder().timeout(TIMEOUT).build()?;
+        let mut builder = reqwest::Client::builder().timeout(TIMEOUT);
+        if let Some(pem) = ca_pem {
+            let certs = reqwest::Certificate::from_pem_bundle(pem)
+                .map_err(|error| ClientError::Invalid(format!("CA certificates: {error}")))?;
+            if certs.is_empty() {
+                return Err(ClientError::Invalid(
+                    "CA certificates: no PEM certificate found".to_owned(),
+                ));
+            }
+            builder = builder.tls_certs_merge(certs);
+        }
+        let http = builder.build()?;
         Ok(Self {
             base,
             token: token.trim().to_owned(),
@@ -462,5 +485,26 @@ mod tests {
             "https://farm.example.com/base/api/nodes/node%20a%2Fb/close"
         );
         Client::new("farm.example.com", "t").unwrap_err();
+    }
+
+    /// A self-signed CA made for this test only; no key exists anywhere.
+    const TEST_CA: &str = "-----BEGIN CERTIFICATE-----
+MIIBbDCCARKgAwIBAgIUT1fd/cOk4mjuFogRyF1RnMTzsbEwCgYIKoZIzj0EAwIw
+GzEZMBcGA1UEAwwQZmFybS1jbGkgdGVzdCBDQTAgFw0yNjEyMjAwNjA3MDBaGA8y
+MTI2MTEyNjA2MDcwMFowGzEZMBcGA1UEAwwQZmFybS1jbGkgdGVzdCBDQTBZMBMG
+ByqGSM49AgEGCCqGSM49AwEHA0IABAknt2gH515NdDc2R5ZXFVBYt3sac1Ta9sKt
+0vO7LpdE/euJXmDcjdHi5bhsw5+RC2KFxrhjB0RRlpvPuXF8lqGjMjAwMB0GA1Ud
+DgQWBBQHk2kFLYC3iurBZG5d1xToxVy8/DAPBgNVHRMBAf8EBTADAQH/MAoGCCqG
+SM49BAMCA0gAMEUCIQCcIrLlC0IHtyxqATz766NTYM2Zpch9xmRJrISxKYktUAIg
+bucNc1NPU1GbwMs3rr/PH0DKkCKWbLpjeSfYKPWwP1A=
+-----END CERTIFICATE-----
+";
+
+    #[test]
+    fn trusts_an_extra_ca_from_pem() {
+        Client::with_roots("https://farm.example.com", "t", Some(TEST_CA.as_bytes())).unwrap();
+        let error = Client::with_roots("https://farm.example.com", "t", Some(b"not a certificate"))
+            .unwrap_err();
+        assert!(error.to_string().contains("no PEM certificate"), "{error}");
     }
 }
