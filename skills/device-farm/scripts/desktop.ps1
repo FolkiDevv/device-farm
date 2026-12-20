@@ -21,21 +21,21 @@ if ($Run) {
 }
 
 if ($Screenshot) {
-    $out = [IO.Path]::GetFullPath($Screenshot)
-    Remove-Item $out -ErrorAction SilentlyContinue
+    $out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Screenshot)
+    Remove-Item -LiteralPath $out -ErrorAction SilentlyContinue
     $code = @"
 Add-Type -AssemblyName System.Windows.Forms,System.Drawing
 `$b=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds
 `$bmp=New-Object System.Drawing.Bitmap `$b.Width,`$b.Height
 [System.Drawing.Graphics]::FromImage(`$bmp).CopyFromScreen(`$b.Location,[System.Drawing.Point]::Empty,`$b.Size)
-`$bmp.Save('$out')
+`$bmp.Save('$($out.Replace("'", "''"))')
 "@
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($code))
     $task = Invoke-OnDesktop 'powershell.exe' "-NoProfile -WindowStyle Hidden -EncodedCommand $encoded"
     $deadline = (Get-Date).AddSeconds(30)
-    while (-not (Test-Path $out) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+    while (-not (Test-Path -LiteralPath $out) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
     Start-Sleep 1
     Unregister-ScheduledTask -TaskName $task -Confirm:$false
-    if (-not (Test-Path $out)) { throw "No screenshot after 30 s: is a desktop session signed in (query user)?" }
+    if (-not (Test-Path -LiteralPath $out)) { throw "No screenshot after 30 s: is a desktop session signed in (query user)?" }
     $out
 }

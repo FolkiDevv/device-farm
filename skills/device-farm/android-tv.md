@@ -5,7 +5,7 @@ The `adb` endpoint is the TV's own adb server, not a device port: skip `adb conn
 ```sh
 T="adb -H <host> -P <port>"
 $T install -g app.apk
-$T shell monkey -p <package> -c android.intent.category.LAUNCHER 1
+$T shell monkey -p <package> -c android.intent.category.LEANBACK_LAUNCHER 1   # TV apps; LAUNCHER for phone apps
 $T shell input keyevent KEYCODE_DPAD_RIGHT   # TV input is the D-pad: DPAD_*, DPAD_CENTER, BACK, HOME
 $T exec-out screencap -p > shot.png
 ```
