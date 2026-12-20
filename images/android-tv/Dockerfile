@@ -9,9 +9,10 @@
 # and platform-tools, .../sys-img/android-tv/sys-img2-3.xml for the system
 # image), check the SHA-1 they list, and record the SHA-256 here.
 
-ARG DEBIAN_RELEASE=trixie
+# Pinned by digest: update the tag and the digest together.
+ARG DEBIAN_IMAGE=debian:trixie-slim@sha256:353279db7fe205451ab3aaf24621c31ce51c344b72fc8a1e9e8003dc03833747
 
-FROM debian:${DEBIAN_RELEASE}-slim AS sdk
+FROM ${DEBIAN_IMAGE} AS sdk
 # Emulator 37.3.10 (stable channel).
 ARG EMULATOR_ZIP=emulator-linux_x64-16970787.zip
 ARG EMULATOR_SHA256=a4405349d8a9c52136ab7861e5331dc40e85574bd91cb8889a298a2ff4c52e26
@@ -42,7 +43,7 @@ RUN set -eu; \
     unzip -q system-image.zip -d /opt/android/system-images/android-34/android-tv; \
     rm -f ./*.zip
 
-FROM debian:${DEBIAN_RELEASE}-slim
+FROM ${DEBIAN_IMAGE}
 # Libraries the emulator loads from the system (it bundles the rest), the
 # screen: a TigerVNC X server (it serves VNC itself, without polling the
 # screen like x11vnc, which could not keep up with the emulator) and noVNC.

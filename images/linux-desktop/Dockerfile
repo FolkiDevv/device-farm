@@ -5,9 +5,10 @@
 # has passwordless sudo: the container is disposable, and agents install what
 # their change needs.
 
-ARG DEBIAN_RELEASE=trixie
+# Pinned by digest: update the tag and the digest together.
+ARG DEBIAN_IMAGE=debian:trixie-slim@sha256:353279db7fe205451ab3aaf24621c31ce51c344b72fc8a1e9e8003dc03833747
 
-FROM debian:${DEBIAN_RELEASE}-slim
+FROM ${DEBIAN_IMAGE}
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         xfce4-session xfwm4 xfce4-panel xfdesktop4 xfce4-settings \
