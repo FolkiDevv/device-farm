@@ -10,8 +10,8 @@ A lease is shared hardware: every agent on the farm waits while you hold one.
 ## Cycle
 
 1. `farm_status`: pick the device type.
-2. `lease_device` with `holder` set to a label no other agent uses (your thread id) and `duration_minutes` to what the test needs (at most 60).
-3. `get_lease` with `wait_seconds=60`, again until `ready`. Each call already waits; add no sleeps. When it stays `queued`:
+2. `lease_device` with `holder` set to a label no other agent uses (your thread id) and `duration_minutes` to what the test needs (at most 60). For `android` that needs the Internet, pass `gpu: false`: the GPU emulator (`gpu: true`, no `vnc`) has none in the guest, and a full farm hands it to requests that leave `gpu` out.
+3. `get_lease` with `wait_seconds=50`, again until `ready`: a full 60 can outlast the MCP client's request timeout. Each call already waits; add no sleeps. When it stays `queued`:
    - `scheduling` or `no_capacity`: keep waiting; a full farm starts it when another lease ends.
    - `node_closed`: `next_open_at` says when. If that is past what the user can wait, release, tell the user when it opens, and offer another device type.
    - anything else, or the lease ends (`queue_timeout`, `boot_failed`, `boot_timeout`): release it and lease once more; if that fails too, release and report the `reason` and `message`.

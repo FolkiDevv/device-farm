@@ -9,7 +9,7 @@ adb -s $A shell monkey -p <package> -c android.intent.category.LAUNCHER 1   # la
 adb -s $A exec-out screencap -p > shot.png
 adb -s $A exec-out uiautomator dump /dev/tty   # UI tree: texts and bounds to tap
 adb -s $A logcat -d
-adb -s $A shell wm user-rotation lock 1        # landscape; 0 portrait, `free` to undo
+adb -s $A shell wm user-rotation lock 1        # landscape after a few seconds; 0 portrait, `free` to undo
 adb disconnect $A                   # before release_device
 ```
 
