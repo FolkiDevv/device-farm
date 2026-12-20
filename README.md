@@ -356,6 +356,7 @@ x86_64 node; the address in a lease's endpoints is the node's (or its `farm_addr
 | `android`       | `android.nomad.hcl`       | [`budtmo/docker-android`](https://github.com/budtmo/docker-android) | `adb`, `vnc` (unless `vnc = false`) |
 | `android-tv`    | `android-tv.nomad.hcl`    | built on each node from `images/android-tv`, never published | `adb`, `vnc` (unless `vnc = false`) |
 | `linux-desktop` | `linux-desktop.nomad.hcl` | built from `images/linux-desktop`                      | `ssh`, `vnc`                    |
+| `windows`       | `windows.nomad.hcl`       | built on each node from `images/windows`, never published | `ssh`, `rdp`                 |
 
 `vnc` is always noVNC: open `http://<address>/?autoconnect=true` in a browser; the Android TV
 and Linux desktop screens ask for a user and the lease secret. The image workflow publishes the
@@ -440,6 +441,115 @@ cache (about 110 MB) count against the memory limit, and Firefox was killed at 1
 
 Variables: `image`, `memory`, `cpu`, `pids`, `disk`, `screen`, `boot_timeout`, `node_class`.
 
+### Windows
+
+A Windows 11 VM. Both endpoints sign in as `farm` with the lease secret the hints give:
+
+- `ssh`: OpenSSH; the shell is Windows PowerShell. `ssh farm@<host> -p <port>`, or `scp`.
+- `rdp`: Remote Desktop, the same desktop the console shows (`farm` is signed in there), for
+  GUI tests and screenshots.
+
+Windows is unactivated (Windows 11 Pro from Microsoft's download, no product key), runs in UTC,
+has no lock screen, no Windows Update, no OneDrive, no sleep, keeps Defender on, and reaches
+the Internet through the node. Each lease starts from the same Windows and loses its changes
+when it ends. Every lease has the same computer name, SSH host key and Remote Desktop
+certificate, so clients should not pin them.
+
+Variables: `windows_version` (shown to agents), `guest_memory`, `guest_cpus`, `memory`, `cpu`,
+`boot_timeout`, `preference`. The image is not one: each node names its own (below).
+
+#### How it runs
+
+The device is a Docker container with QEMU and KVM. The image, `localhost/farm-windows:<date>`,
+holds the installed Windows disk (qcow2, never written) and, by default, a saved copy of that
+Windows running: its memory and the disk changes of its first boot.
+`images/windows/runtime/farm-windows` starts each lease on a qcow2 overlay in the container's
+writable layer, so the overlay is deleted with the container when the lease ends. With the
+saved VM, QEMU loads the memory and resumes Windows where it was saved, instead of booting it;
+a new VM generation ID makes Windows reseed its random number generator, so leases do not
+share it. QEMU's user-mode network forwards the container's ports 22 and 3389 into the VM. Once
+SSH answers, the container signs in with a key that only the image holds, sets the clock and
+then the lease secret as the password of `farm`, and reports ready. The container drops all
+Linux capabilities, and QEMU runs in its seccomp sandbox.
+
+Why a container and not Nomad's `qemu` driver: the container needs nothing on the node beyond
+what the Android templates already use (`/dev/kvm`, no capabilities, no Docker volumes), the
+guest's network is the container's, and the image pins QEMU and the UEFI firmware to the ones
+Windows was installed with. The `qemu` driver would need QEMU installed on every node, plugin
+settings (`image_paths`, `args_allowlist`) with an agent restart, and runs QEMU in the node's
+own network namespace. A cold boot takes as long either way: the same QEMU boots the same disk.
+Resuming a saved VM needs the QEMU and the saved state to match exactly, which one image keeps
+together.
+
+#### On the node
+
+- 4.5 GiB of memory per lease (the template's `memory`): a VM with 4 GiB takes about 4.1 GiB
+  with QEMU.
+- Disk: about 16 GB for the image, and per lease what the lease writes (the VM's disk is 64 GB).
+  The build needs 80 GB free while it runs.
+- The image, built on that node: it is never pushed to a registry, since it holds a Windows
+  installation. The node names it in its metadata, as `build.sh` prints at the end:
+
+  ```sh
+  nomad node meta apply -node-id <node> farm_windows_image=localhost/farm-windows:<date> \
+    farm_windows_cpu='<CPU model>'
+  ```
+
+  The template runs only on nodes with `farm_windows_image`, and only while the node's CPU
+  model (`attr.cpu.modelname`) is `farm_windows_cpu`, the one the saved VM was captured on: a
+  saved VM resumes only on that CPU. Until a node qualifies, leases wait as `no_matching_node`.
+  After a CPU change, rebuild on the node and apply the new metadata. Metadata applied this way
+  survives agent restarts; the client configuration's `meta` block works as well.
+
+#### Building the image
+
+`images/windows/build.sh` runs on the node as root with a Nomad token that can submit and read
+jobs in the namespace (no agent or node rights):
+
+```sh
+sudo NOMAD_TOKEN=<token> images/windows/build.sh --namespace default
+```
+
+1. It runs `images/windows/install.nomad.hcl` as a Nomad job (so the install's memory counts
+   against the node): [dockur/windows](https://github.com/dockur/windows) downloads Windows 11
+   from Microsoft and installs it unattended, with a random password nobody sees; at the first
+   sign-in `oem/setup.ps1` installs the pinned Win32-OpenSSH release, the image's key, Remote
+   Desktop, the update and power settings, reports `ok` or why it failed on the VM's serial
+   port, and shuts Windows down either way. The job publishes no port: `build.sh` prints how to
+   watch the screen through the job's VNC socket, which only root on the node can open.
+2. It compacts the disk while the install job still runs (so Nomad cannot collect its files),
+   then stops the job and builds `localhost/farm-windows:<date>` from `images/windows/runtime/`.
+3. It runs `images/windows/capture.nomad.hcl`: the image boots once, Windows settles for three
+   minutes, and QEMU saves it; the saved VM becomes the image's top layer. `--no-snapshot`
+   skips this step, and leases then boot Windows.
+4. It tags the image `:current` too and prints the node metadata to apply, with the dated tag.
+
+The jobs wait in Nomad's queue while leases fill the node. A build that fails or is
+interrupted stops and purges its jobs and says which step failed; `build.sh` refuses to start
+while an earlier build's job still runs. Rebuild after a node is recreated or its CPU changes,
+after changing `images/windows/`, or to pick up a newer Windows or dockur release (pinned in
+`build.sh`). `--resume` continues from a finished install when building the image failed (the
+compacted disk stays in the build's work directory); after a failed saved-VM step, rebuild or
+keep the image as it is (it cold-boots). `--tag` names the image other than by date.
+
+#### Measured
+
+On a nested-KVM farm node, with the template's values (4 GiB, 2 vCPUs):
+
+|                                 | Saved VM (default)                     | Cold boot (`--no-snapshot`)                        |
+| ------------------------------- | -------------------------------------- | -------------------------------------------------- |
+| `lease_device` to `ready`       | 14–25 s                                | 50 s; about 105 s on the first lease after a build |
+| QEMU start to `ready`           | 13–24 s (memory loaded after 4–7 s)    | 49–55 s; 106 s on the first                        |
+| Memory of a running lease       | 3.7–4.0 GiB                            | 4.1 GiB                                            |
+| Overlay right after `ready`     | 45–270 MB                              | 120–360 MB                                         |
+| Overlay after five idle minutes | 0.6 GB                                 | 1.4 GB                                             |
+| Image                           | 16.2 GB: disk 11.6 GB, saved VM 3.9 GB | about 12 GB                                        |
+
+The first cold boot after a build reads the whole disk from storage; later ones find it in the
+node's page cache. A lease's overlay grows with what it writes, Windows' own background work
+included. The build took 47 minutes: 37 for the install (4 of them downloading the ISO),
+8 for the saved VM.
+
 ### Access
 
 Agents holding the farm's agent token trust each other. The broker has no lease owners:
@@ -454,23 +564,26 @@ device until its lease ends.
 | `android-tv`: `adb`            | none                         |
 | `android-tv`: `vnc`            | user `android`, lease secret |
 | `linux-desktop`: `ssh`, `vnc`  | user `farm`, lease secret    |
+| `windows`: `ssh`, `rdp`        | user `farm`, lease secret    |
 
 VNC uses VeNCrypt Plain: PAM checks the whole secret, where classic VNC authentication would
 use its first 8 characters. Plain sends the secret unencrypted, as the noVNC page and adb travel
 too, so the agents' network should be encrypted, such as a VPN. The secret is not in the
-environment of the desktop session or the emulator.
+environment of the desktop session or the emulator. Windows holds it only as the password of
+`farm`; SSH and Remote Desktop encrypt it on the way.
 
 ### Node requirements
 
 - Nomad's Docker driver; the templates need no privileged containers, volumes or extra
   capabilities.
-- `android` and `android-tv`: `/dev/kvm` on the node, which the Docker driver passes to the
-  container as a device. In a VM that means nested virtualization.
+- `android`, `android-tv` and `windows`: `/dev/kvm` on the node, which the Docker driver passes
+  to the container as a device. In a VM that means nested virtualization.
 - Disk for the images, which the node must keep between leases: Docker image garbage collection
   off in the Nomad client (`plugin "docker" { config { gc { image = false } } }`). With it on,
-  Nomad deletes an image a few minutes after its last lease; `android-tv` cannot be pulled back.
-  Sizes are below.
-- The `android-tv` image, built on the node (see [Android TV](#android-tv)).
+  Nomad deletes an image a few minutes after its last lease; `android-tv` and `windows` cannot be
+  pulled back. Sizes are below and under [Windows](#windows).
+- The `android-tv` and `windows` images, built on the node (see [Android TV](#android-tv) and
+  [Windows](#windows)).
 - Containers' outbound network closed by the operator. Devices run on Docker's bridge network
   and can connect to whatever the node reaches: the node itself (Nomad's API, SSH, other
   services), its local network, and other devices' ports. A template cannot prevent that, and a
