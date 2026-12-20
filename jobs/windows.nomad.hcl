@@ -12,6 +12,10 @@
 # `farm_windows_image` (the image tag) and `farm_windows_cpu` (its CPU
 # model). On other nodes a lease waits in the queue.
 #
+# Disk is not capped by Nomad: the overlay is on the node's disk, which
+# Docker can cap only on XFS with project quotas. So farm-windows ends the
+# lease once the overlay takes `disk` MiB (see README).
+#
 # Agents get SSH (PowerShell) and Remote Desktop, both signing in as `farm`
 # with the lease secret as password: the allocation id, which Nomad makes
 # random for each allocation. The broker fills it into the hints as
@@ -54,8 +58,14 @@ variable "cpu" {
 
 variable "boot_timeout" {
   type        = string
-  description = "Longest time from placement to a device that takes the lease password."
+  description = "Longest time from placement to a device that takes the lease password. Keep it over 4m: farm-windows waits that long for SSH and logs why it gave up."
   default     = "5m"
+}
+
+variable "disk" {
+  type        = number
+  description = "Most a lease's overlay may take on the node's disk, in MiB, before the lease ends; 0 for no limit."
+  default     = 20480
 }
 
 variable "preference" {
@@ -154,6 +164,7 @@ job "windows" {
         FARM_PASSWORD = "${NOMAD_ALLOC_ID}"
         RAM_SIZE      = var.guest_memory
         CPU_CORES     = "${var.guest_cpus}"
+        DISK_LIMIT_MB = "${var.disk}"
       }
 
       resources {

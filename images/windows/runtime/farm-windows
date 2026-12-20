@@ -24,7 +24,11 @@
 #   FARM_USER       the Windows account (default: farm)
 #   RAM_SIZE        guest memory, as QEMU's -m takes it (default: 4G)
 #   CPU_CORES       guest vCPUs (default: 2)
-#   SSH_TIMEOUT     seconds to wait for SSH in the guest (default: 600)
+#   SSH_TIMEOUT     seconds to wait for SSH in the guest (default: 240, under
+#                   the template's boot_timeout, so that the reason lands in
+#                   the task's log before the broker gives up)
+#   DISK_LIMIT_MB   leases: most the overlay may take on the node's disk, in
+#                   MiB, before the lease ends (default: 20480; 0: no limit)
 #   SETTLE          capture: seconds to let Windows go idle after SSH
 #                   answers, before saving it (default: 180)
 
@@ -36,7 +40,8 @@ mode=${1:-lease}
 user=${FARM_USER:-farm}
 ram=${RAM_SIZE:-4G}
 cores=${CPU_CORES:-2}
-ssh_timeout=${SSH_TIMEOUT:-600}
+ssh_timeout=${SSH_TIMEOUT:-240}
+disk_limit_mb=${DISK_LIMIT_MB:-20480}
 
 log() { printf '%s farm-windows: %s\n' "$(date -u +%H:%M:%S.%3N)" "$*"; }
 die() { log "$*"; exit 1; }
@@ -45,6 +50,7 @@ started=$(date +%s.%N)
 elapsed() { awk -v s="$started" -v n="$(date +%s.%N)" 'BEGIN { printf "%.1fs", n - s }'; }
 
 [[ $user =~ ^[A-Za-z0-9_-]{1,20}$ ]] || die "FARM_USER is not a plain account name"
+[[ $disk_limit_mb =~ ^[0-9]+$ ]] || die "DISK_LIMIT_MB is not a number of MiB"
 
 restore=false
 case $mode in
@@ -129,6 +135,28 @@ qemu=$!
 # Release ends the lease: no clean shutdown is needed, the disk goes away.
 trap 'kill "$qemu" 2>/dev/null || :' TERM INT
 log "qemu started (pid $qemu, $mode, restore: $restore)"
+
+# The overlay is the lease's only write to the node's disk, and Docker cannot
+# cap a container's writable layer there (overlay2 needs XFS with project
+# quotas). So the container watches the overlay's blocks on disk and stops
+# the VM, which ends the lease, once they pass the limit. The guest has no way
+# into the container, so it cannot stop the watch. A check every 2 s lets a
+# fast writer get past the limit by what it writes in that time.
+if [ "$mode" = lease ] && ((disk_limit_mb > 0)); then
+    (
+        trap - TERM INT
+        while sleep 2 && kill -0 "$qemu" 2>/dev/null; do
+            used=$(du -m "$disk" | cut -f1)
+            if ((used > disk_limit_mb)); then
+                log "the VM's disk takes ${used} MiB on the node, over its limit of" \
+                    "${disk_limit_mb} MiB: stopping it, which ends the lease"
+                touch "$run_dir/disk-full"
+                kill "$qemu"
+                exit 0
+            fi
+        done
+    ) &
+fi
 
 # Runs QMP commands, one JSON object per argument, and prints the last
 # reply. Waits for the socket while QEMU starts.
@@ -250,4 +278,5 @@ touch "$run_dir/ready"
 log "ready after $(elapsed)"
 
 wait "$qemu" || :
+[ ! -e "$run_dir/disk-full" ] || die "the lease ended: its disk passed ${disk_limit_mb} MiB"
 log "the VM stopped"

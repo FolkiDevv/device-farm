@@ -8,3 +8,4 @@ guest_cpus   = 2
 memory       = 4608
 cpu          = 4000
 boot_timeout = "5m"
+disk         = 20480
