@@ -6,8 +6,11 @@
 # never written, and the overlay goes with the container when the lease
 # ends. An image built with a saved VM (the default) resumes Windows from
 # memory instead of booting it: a lease is ready in about 15 seconds, not 50.
-# The image exists only in the Docker of the node that built it, so leases
-# run only on nodes that have it (see `node_class`).
+# The image exists only in the Docker of the node that built it, and its
+# saved VM resumes only on the CPU model it was saved on. So a node offers
+# Windows only once it names both in its metadata, as build.sh prints:
+# `farm_windows_image` (the image tag) and `farm_windows_cpu` (its CPU
+# model). On other nodes a lease waits in the queue.
 #
 # Agents get SSH (PowerShell) and Remote Desktop, both signing in as `farm`
 # with the lease secret as password: the allocation id, which Nomad makes
@@ -18,12 +21,6 @@
 # Everything that depends on the installation is a variable: set real values
 # in `<FARM_TEMPLATE_VARS_DIR>/windows.vars.hcl` (see
 # windows.vars.example.hcl).
-
-variable "image" {
-  type        = string
-  description = "Windows device image built on the node by images/windows/build.sh. Not :latest, which Nomad always pulls."
-  default     = "localhost/farm-windows:current"
-}
 
 variable "windows_version" {
   type        = string
@@ -59,12 +56,6 @@ variable "boot_timeout" {
   type        = string
   description = "Longest time from placement to a device that takes the lease password."
   default     = "5m"
-}
-
-variable "node_class" {
-  type        = string
-  description = "Run only on nodes of this class (the nodes that built the image); empty for any."
-  default     = ""
 }
 
 variable "preference" {
@@ -121,12 +112,15 @@ job "windows" {
       value     = "amd64"
     }
 
-    dynamic "constraint" {
-      for_each = var.node_class == "" ? [] : [var.node_class]
-      content {
-        attribute = "${node.class}"
-        value     = constraint.value
-      }
+    # A node with the image, still on the CPU its saved VM was saved on.
+    constraint {
+      attribute = "${meta.farm_windows_image}"
+      operator  = "is_set"
+    }
+
+    constraint {
+      attribute = "${meta.farm_windows_cpu}"
+      value     = "${attr.cpu.modelname}"
     }
 
     network {
@@ -142,9 +136,9 @@ job "windows" {
       driver = "docker"
 
       config {
-        image = var.image
-        ports = ["ssh", "rdp"]
-        # Built on the node, never pulled.
+        # The node's own build, never pulled.
+        image      = "${meta.farm_windows_image}"
+        ports      = ["ssh", "rdp"]
         force_pull = false
         devices = [
           {

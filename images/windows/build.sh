@@ -14,6 +14,7 @@
 # 3. Unless --no-snapshot, runs capture.nomad.hcl: boots the image once, lets
 #    Windows settle and saves the VM, which runtime/Dockerfile.snapshot adds
 #    as a layer: leases then resume it instead of booting.
+# 4. Prints the node metadata that lets jobs/windows.nomad.hcl run here.
 #
 # --resume skips the install and reuses the disk and key an earlier build
 # left in WORK_DIR when it failed after the install.
@@ -245,4 +246,9 @@ fi
 clear_work
 docker tag "$image" localhost/farm-windows:current
 log "done: $image, also tagged :current ($(docker image inspect -f '{{.Size}}' "$image" | numfmt --to=iec))"
-log "pin \"$image\" in windows.vars.hcl to keep it when the next build moves :current"
+# The template runs only on nodes that name their image and the CPU it was
+# saved on; a token with node write rights sets both.
+cpu=$(sed -n 's/^model name[[:space:]]*: //p' /proc/cpuinfo | head -n 1)
+log "let leases use it:"
+printf "nomad node meta apply -node-id %s farm_windows_image=%q farm_windows_cpu=%q\n" \
+    "$node" "$image" "$cpu"
