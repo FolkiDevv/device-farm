@@ -161,10 +161,16 @@ wait_alloc() {
 }
 
 install_done() { [ -f "$data_dir/alloc/$1/install/local/storage/farm-exit" ]; }
+# A socket only the user who ran sudo can open, which ssh -L forwards: a TCP
+# port on the node would show the screen to every local user.
 install_screen() {
-    log "to watch the screen: sudo socat TCP-LISTEN:5900,bind=127.0.0.1,fork" \
-        "UNIX-CONNECT:$data_dir/alloc/$1/install/local/storage/vnc.sock, then VNC to" \
-        "127.0.0.1:5900 on the node"
+    local who=${SUDO_USER:-root} home
+    home=$(getent passwd "$who" | cut -d: -f6) || home=/root
+    log "to watch the screen, on the node: sudo socat" \
+        "UNIX-LISTEN:$home/farm-windows-vnc.sock,mode=600,user=$who,fork" \
+        "UNIX-CONNECT:$data_dir/alloc/$1/install/local/storage/vnc.sock;" \
+        "then on your machine: ssh -L 5900:$home/farm-windows-vnc.sock $who@<node>" \
+        "and VNC to 127.0.0.1:5900"
 }
 capture_done() { [ -f "$data_dir/alloc/$1/alloc/capture/done" ]; }
 
