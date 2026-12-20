@@ -16,6 +16,7 @@ a particular deployment.
 - `images/`: device images the templates run. The image workflow publishes `linux-desktop`
   next to the broker; `android-tv` holds Android SDK components that may not be redistributed,
   so CI only builds it and nodes build their own (`images/android-tv/build.sh`).
+- `skills/device-farm`: the skill agents load to lease and use devices (install in README.md).
 
 The broker keeps its modules under `src/app/` with `pub(super)` items: `unreachable_pub` and
 clippy's `redundant_pub_crate` both apply, and this layout satisfies both. Integration tests
