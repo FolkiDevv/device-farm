@@ -252,6 +252,22 @@ later. A lease's `state` is `queued`, `starting`, `ready` or `ended`; its `reaso
 | `ready`    | none, or `node_closed` when its node has closed: it ends at `ends_at`; `next_open_at` says when the node reopens |
 | `ended`    | `released`, `expired`, `queue_timeout`, `boot_timeout`, `boot_failed`, `lost`, `exited`, `node_closed` (with `next_open_at`), `stopped_by_owner`, `stopped` |
 
+### Agent skill
+
+`skills/device-farm` is a skill that walks an agent through a lease, from `farm_status` to
+release, and through connecting to each device type; its description makes agents load it when a
+change must run on a device. Install it per user by copying the folder into each agent's
+skills directory: Claude Code reads `~/.claude/skills`, Codex `~/.codex/skills`, and Antigravity
+under T3 Code `~/.gemini/config/skills`.
+
+```sh
+for d in ~/.claude/skills ~/.codex/skills ~/.gemini/config/skills; do
+  [ -d "$d" ] && rm -rf "$d/device-farm" && cp -R skills/device-farm "$d/"
+done
+```
+
+Agents get the `farm` MCP server separately, from their client's MCP settings.
+
 ## Owner API
 
 Under `/api`, with `Authorization: Bearer <owner token>`; the agent token gets 403. The `farm`
