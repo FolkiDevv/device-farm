@@ -24,6 +24,7 @@ use serde::Serialize;
 use crate::app::duration::add;
 use crate::app::nomad::{AllocStub, Node, NodeStub};
 use crate::app::schedule::OpenTimes;
+use crate::app::template::Template;
 
 /// Variable path prefix for node overrides.
 const OVERRIDE_PREFIX: &str = "farm/nodes/";
@@ -466,6 +467,20 @@ impl NodeView {
                 .cloned(),
             details,
         }
+    }
+
+    /// Whether the node could start this template's device right now: up,
+    /// open, able to run it, with its memory free. A node without a full
+    /// record from Nomad cannot be judged and does not count.
+    pub(crate) fn starts_now(&self, template: &Template) -> bool {
+        let free = self.memory_free_mb;
+        self.up
+            && self.open
+            && free >= template.memory_mb
+            && self
+                .details
+                .as_ref()
+                .is_some_and(|details| template.placement.allows(details, true))
     }
 
     /// When the node is expected to accept new devices again, if closed.
@@ -1251,6 +1266,35 @@ mod tests {
         assert_eq!(view.memory_total_mb, 7000);
         assert_eq!(view.memory_free_mb, 4500);
         assert_eq!(view.devices, 2);
+    }
+
+    #[test]
+    fn starts_now_needs_an_open_node_with_room() {
+        let template = Template::from_job(&crate::app::template::tests::job()).unwrap();
+        let details = || Some(Node::default());
+        let open = |allocs: &[AllocStub]| {
+            NodeView::from_parts(&stub(), details(), unscheduled(at("10:00"), None), allocs)
+        };
+        // 7000 MB for jobs; the template takes 4096.
+        assert!(open(&[alloc("running", 2900)]).starts_now(&template));
+        assert!(
+            !open(&[alloc("running", 3000)]).starts_now(&template),
+            "full"
+        );
+        let closed = NodeView::from_parts(&stub(), details(), scheduled(at("12:30"), None), &[]);
+        assert!(!closed.starts_now(&template), "closed");
+        let unknown = NodeView::from_parts(&stub(), None, unscheduled(at("10:00"), None), &[]);
+        assert!(!unknown.starts_now(&template), "no record to match against");
+        let down = NodeView::from_parts(
+            &NodeStub {
+                status: "down".to_owned(),
+                ..stub()
+            },
+            details(),
+            unscheduled(at("10:00"), None),
+            &[],
+        );
+        assert!(!down.starts_now(&template), "down");
     }
 
     #[test]

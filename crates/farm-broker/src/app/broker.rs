@@ -439,7 +439,38 @@ impl Broker {
             .map(str::trim)
             .filter(|a| !a.is_empty());
         let candidates = template::candidates(&self.inner.templates, &device, arch, request.gpu);
-        let Some(chosen) = candidates.first() else {
+        let chosen = {
+            // As of the last reconcile pass. The write lock and the memory
+            // taken below keep back-to-back requests from all counting on the
+            // same free memory before the next pass.
+            let mut snapshot = self
+                .inner
+                .snapshot
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            let chosen = template::choose(
+                &candidates,
+                |template| snapshot.nodes.iter().any(|node| node.starts_now(template)),
+                |template| {
+                    snapshot.nodes.iter().any(|node| {
+                        node.details
+                            .as_ref()
+                            .is_some_and(|details| template.placement.allows(details, node.up))
+                    })
+                },
+            );
+            if let Some(template) = chosen
+                && let Some(node) = snapshot
+                    .nodes
+                    .iter_mut()
+                    .find(|node| node.starts_now(template))
+            {
+                node.memory_free_mb = node.memory_free_mb.saturating_sub(template.memory_mb);
+            }
+            drop(snapshot);
+            chosen
+        };
+        let Some(chosen) = chosen else {
             let variants: Vec<String> = self
                 .inner
                 .templates
