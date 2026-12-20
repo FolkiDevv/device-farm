@@ -89,6 +89,7 @@ COPY --chown=android:android avd/ /home/android/.android/avd/
 COPY --chown=android:android \
     ["config/Emulator.conf", "/home/android/.config/Android Open Source Project/"]
 COPY --chmod=755 start.sh /usr/local/bin/start-device
+COPY --chmod=755 ready.sh /usr/local/bin/farm-ready
 ENV EMULATOR_ADDITIONAL_ARGS="" \
     WEB_VNC=true
 # 5037: the adb server agents use (see start.sh); 6080: noVNC.

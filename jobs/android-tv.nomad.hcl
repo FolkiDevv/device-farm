@@ -89,7 +89,7 @@ job "android-tv" {
     farm_hint_vnc      = "open http://{address}/?autoconnect=true in a browser (noVNC); user android, password {alloc_id}"
     farm_ready         = "exec"
     farm_ready_task    = "emulator"
-    farm_ready_command = jsonencode(["adb", "shell", "getprop", "sys.boot_completed"])
+    farm_ready_command = jsonencode(["/usr/local/bin/farm-ready"])
     farm_ready_output  = "1"
     farm_boot_timeout  = var.boot_timeout
   }
