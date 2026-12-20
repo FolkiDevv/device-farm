@@ -9,6 +9,11 @@
 # Nomad's image garbage collection off on such nodes, or it deletes the image
 # after the last lease.
 #
+# Access: whoever reaches the device's ports controls it. The adb endpoint has
+# no password; VNC asks for the user `android` and the lease secret (the
+# allocation id, filled into the VNC hint as {alloc_id}). Agents holding the
+# farm's agent token can read every lease's secret: they trust each other.
+#
 # adb: the TV system image is a release build that requires adb
 # authorization, and the emulator authorizes only the adb server running next
 # to it in the container. So the `adb` endpoint is that server, not the
@@ -81,7 +86,7 @@ job "android-tv" {
     farm_description   = "Android 14 TV emulator (x86, 1080p)${var.vnc ? "" : ", no screen"}"
     farm_endpoints     = var.vnc ? "adb,vnc" : "adb"
     farm_hint_adb      = "export ADB_SERVER_SOCKET=tcp:{address}, then adb as usual (adb install, adb shell); not adb connect"
-    farm_hint_vnc      = "open http://{address}/?autoconnect=true in a browser (noVNC)"
+    farm_hint_vnc      = "open http://{address}/?autoconnect=true in a browser (noVNC); user android, password {alloc_id}"
     farm_ready         = "exec"
     farm_ready_task    = "emulator"
     farm_ready_command = jsonencode(["adb", "shell", "getprop", "sys.boot_completed"])

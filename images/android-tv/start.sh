@@ -7,6 +7,10 @@
 #   WEB_VNC                   "true" (default) for a screen served over noVNC
 #                             on port 6080; "false" runs the emulator without
 #                             a window, which saves memory.
+#   FARM_PASSWORD             the lease secret: password of the user `android`
+#                             for VNC. Defaults to NOMAD_ALLOC_ID, which Nomad
+#                             makes random for each allocation and the broker
+#                             hands to the lease holder as {alloc_id}.
 #   EMULATOR_ADDITIONAL_ARGS  extra emulator arguments, such as
 #                             "-memory 3072 -cores 4".
 #
@@ -20,7 +24,18 @@ set -euo pipefail
 if [ "$(id -u)" = 0 ]; then
     # The container's own /dev/kvm node; the host's stays as it is.
     chown android:android /dev/kvm
-    exec setpriv --reuid=android --regid=android --init-groups \
+    if [ "${WEB_VNC:-true}" = true ]; then
+        password="${FARM_PASSWORD:-${NOMAD_ALLOC_ID:-}}"
+        if [ -z "$password" ]; then
+            echo "set FARM_PASSWORD (or run under Nomad, which sets NOMAD_ALLOC_ID)" >&2
+            exit 1
+        fi
+        echo "android:$password" | chpasswd
+        unset password
+    fi
+    # Nothing started from here on sees the secret.
+    exec env -u FARM_PASSWORD -u NOMAD_ALLOC_ID -u NOMAD_SHORT_ALLOC_ID \
+        setpriv --reuid=android --regid=android --init-groups \
         env HOME=/home/android USER=android "$0" "$@"
 fi
 
@@ -43,10 +58,20 @@ adb -a start-server
 window_args=(-no-window)
 if [ "${WEB_VNC:-true}" = true ]; then
     export DISPLAY=:0
-    # VNC only on the loopback interface: agents reach it through noVNC.
-    # The TV screen at 1:1 (-fixed-scale) plus the emulator's toolbar.
-    Xvnc :0 -geometry 1984x1080 -depth 24 -SecurityTypes None -localhost \
-        -rfbport 5900 -AlwaysShared -nolisten tcp &
+    # VNC listens only on the loopback interface (agents reach it through
+    # noVNC) and asks for the user `android` and the lease secret, which PAM
+    # checks. VeNCrypt Plain, unlike classic VNC authentication, takes the
+    # whole secret rather than its first 8 characters; it sends it
+    # unencrypted, as the noVNC page itself is. Every connection comes from
+    # noVNC on 127.0.0.1, so the blacklist, which counts failures per client
+    # address, would lock the lease holder out after a few wrong passwords
+    # from anyone: the secret is far too long to guess, so the blacklist is
+    # effectively off. The TV screen at 1:1 (-fixed-scale) plus the
+    # emulator's toolbar.
+    Xvnc :0 -geometry 1984x1080 -depth 24 \
+        -SecurityTypes Plain -PlainUsers android -PAMService tigervnc \
+        -BlacklistThreshold 1000000 \
+        -localhost -rfbport 5900 -AlwaysShared -nolisten tcp &
     pids+=($!)
     for _ in $(seq 50); do
         [ -e /tmp/.X11-unix/X0 ] && break

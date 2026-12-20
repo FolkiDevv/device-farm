@@ -2,12 +2,15 @@
 # on a VNC display, served over noVNC, and SSH. The image is built from
 # images/linux-desktop.
 #
-# Access: the agent logs in over SSH as `farm`. The password is the lease's
-# allocation id, which Nomad makes random for each allocation: the container
-# reads it from NOMAD_ALLOC_ID, and the broker fills it into the SSH hint as
-# {alloc_id}. Every lease has its own password and none is built into the
-# image. `farm` has passwordless sudo, and SSH sessions get DISPLAY=:0, so a
-# GUI program started over SSH shows up in VNC.
+# Access: the agent logs in over SSH, and over VNC, as `farm` with the lease
+# secret: the allocation id, which Nomad makes random for each allocation.
+# The container reads it from NOMAD_ALLOC_ID, and the broker fills it into the
+# hints as {alloc_id}. No password is built into the image, and one lease's
+# secret does not open another lease. The secret keeps out whoever can reach
+# the ports without the farm's agent token; it does not separate agents that
+# hold the token, since get_lease shows any lease's secret to them: they trust
+# each other. `farm` has passwordless sudo, and SSH sessions get DISPLAY=:0,
+# so a GUI program started over SSH shows up in VNC.
 #
 # Everything that depends on the installation is a variable: set real values
 # in `<FARM_TEMPLATE_VARS_DIR>/linux-desktop.vars.hcl` (see
@@ -67,7 +70,7 @@ job "linux-desktop" {
     farm_description   = "Debian 13 with XFCE (x86_64, ${var.screen}); SSH as farm with sudo, DISPLAY=:0"
     farm_endpoints     = "ssh,vnc"
     farm_hint_ssh      = "ssh -p {port} farm@{host} with password {alloc_id}; sudo needs no password, DISPLAY=:0 is the desktop"
-    farm_hint_vnc      = "open http://{address}/?autoconnect=true in a browser (noVNC)"
+    farm_hint_vnc      = "open http://{address}/?autoconnect=true in a browser (noVNC); user farm, password {alloc_id}"
     farm_ready         = "exec"
     farm_ready_task    = "desktop"
     farm_ready_command = jsonencode(["/usr/local/bin/farm-ready"])
