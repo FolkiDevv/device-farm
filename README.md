@@ -189,16 +189,19 @@ schedule again.
 
 - `farm node pause` closes the node now: no new leases, and running ones end after the grace
   (`FARM_CLOSE_GRACE` unless the command gives `--grace`). A pause only ever shortens leases:
-  they still end no later than the schedule would end them (the window's end plus `grace`), so
-  `--keep-leases` means "do not stop them before the schedule would", and a longer `--grace`
-  than that is cut to it. When a pause lapses, leases go back to the schedule's deadline.
+  they still end no later than the hours would end them (the end of the window, or of an
+  owner's opening the pause interrupts, plus `grace`), so `--keep-leases` means "do not stop
+  them before the hours would", and a longer `--grace` than that is cut to it. A pause over an
+  opening (or in the grace after one) interrupts it: when the pause lapses first, the opening
+  holds again until its end. When a pause lapses, leases go back to the hours' deadline.
 - `farm node open` opens it outside the schedule until a time. If the schedule is closed then,
   the node closes as at the end of a window: `close_margin` before, `grace` after, counted from
   the end of the opening. An opening that runs into a window joins it.
 - `farm node resume` drops a command early. Ending an opening this way counts as its end: leases
   on a node the schedule keeps closed get the grace from that moment. An opening that already
-  ran out is left as it is, so its leases keep the grace from its end. Dropping a pause gives
-  leases the schedule's deadline, which is never earlier than the pause's.
+  ran out is left as it is, so its leases keep the grace from its end. Resuming a pause that
+  interrupted an opening ends that opening the same way. Dropping any other pause gives leases
+  the schedule's deadline, which is never earlier than the pause's.
 
 A command lives in a Nomad variable under `farm/nodes/`, and everything else follows from the
 schedule and the clock. A broker restart at any moment therefore loses no command and stops no

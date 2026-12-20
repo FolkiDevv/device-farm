@@ -797,18 +797,28 @@ impl Broker {
             return Err(BrokerError::Invalid("`until` is in the past.".to_owned()));
         }
         let grace = request.grace.unwrap_or(self.inner.settings.close_grace);
+        let pass = self.inner.pass_lock.lock().await;
+        // The close replaces whatever the node's record holds; an owner's
+        // opening it interrupts is kept in it, so devices keep that
+        // opening's grace and the opening resumes after the close.
+        let path = override_path(name);
+        let stored = self.inner.nomad.variable(&path).await?;
+        let index = stored.as_ref().map_or(0, |var| var.modify_index);
+        let previous = stored.and_then(|var| Override::from_items(&var.items));
         let override_ = Override {
             open: false,
             until: request.until,
             reason: request.reason,
             evict_at: (!request.keep_leases).then(|| add(now, grace)),
             set_at: now,
+            opened_until: nodes::interrupted_opening(previous.as_ref(), self.rules().grace, now),
         };
-        {
-            let _pass = self.inner.pass_lock.lock().await;
-            self.put_override(name, &override_).await?;
-            self.inner.nomad.set_eligibility(&node_id, false).await?;
-        }
+        self.inner
+            .nomad
+            .put_variable(&path, &override_.to_items(), index)
+            .await?;
+        self.inner.nomad.set_eligibility(&node_id, false).await?;
+        drop(pass);
         tracing::info!(node = %name, until = ?override_.until, "node closed");
         self.refresh().await;
         Ok(self.status())
@@ -846,6 +856,7 @@ impl Broker {
                 reason: String::new(),
                 evict_at: None,
                 set_at: now,
+                opened_until: None,
             };
             self.put_override(name, &override_).await?;
         } else {

@@ -56,6 +56,11 @@ pub(super) struct Override {
     /// For a close: when leases still running on the node are ended.
     pub(crate) evict_at: Option<Timestamp>,
     pub(crate) set_at: Timestamp,
+    /// For a close that interrupted an owner's opening (still running, or
+    /// in the grace after it): when that opening ends. The opening holds
+    /// again once the close lapses, and devices keep its grace. An optional
+    /// item, so records without it read as before.
+    pub(crate) opened_until: Option<Timestamp>,
 }
 
 impl Override {
@@ -73,6 +78,9 @@ impl Override {
         if let Some(evict_at) = self.evict_at {
             items.insert("evict_at".to_owned(), evict_at.to_string());
         }
+        if let Some(opened_until) = self.opened_until {
+            items.insert("opened_until".to_owned(), opened_until.to_string());
+        }
         items
     }
 
@@ -89,6 +97,7 @@ impl Override {
             reason: items.get("reason").cloned().unwrap_or_default(),
             evict_at: time("evict_at"),
             set_at: time("set_at").unwrap_or(Timestamp::UNIX_EPOCH),
+            opened_until: time("opened_until"),
         })
     }
 
@@ -98,10 +107,35 @@ impl Override {
     }
 
     /// Whether a lapsed override is no longer needed: the grace after its
-    /// end has passed.
+    /// end, and after the end of an opening it interrupted, has passed.
     pub(crate) fn spent(&self, now: Timestamp, grace: Duration) -> bool {
-        self.until.is_some_and(|until| now >= add(until, grace))
+        self.until.is_some_and(|until| {
+            let last = self.opened_until.map_or(until, |end| end.max(until));
+            now >= add(last, grace)
+        })
     }
+
+    /// When the owner's opening this record stands for ends: an opening's
+    /// own end, or for a close the end of the opening it interrupted.
+    pub(crate) const fn opening_end(&self) -> Option<Timestamp> {
+        if self.open {
+            self.until
+        } else {
+            self.opened_until
+        }
+    }
+}
+
+/// The opening that a close made at `now` interrupts: the stored record's
+/// opening, if it has not ended yet or is still in the grace after its end.
+pub(super) fn interrupted_opening(
+    stored: Option<&Override>,
+    grace: Duration,
+    now: Timestamp,
+) -> Option<Timestamp> {
+    stored
+        .and_then(Override::opening_end)
+        .filter(|end| now < add(*end, grace))
 }
 
 /// Where a node's hours come from, before any override.
@@ -201,12 +235,12 @@ fn lease_deadline(
         return times.closes_after(now).map(|end| add(end, grace));
     }
     // The node closed when its last opening ended or when an owner's
-    // opening lapsed, whichever was later. A lapsed close says nothing
-    // about when the hours ended.
+    // opening ended (lapsed, or interrupted by a close and run out since),
+    // whichever was later. A close's own end says nothing about when the
+    // hours ended.
     let lapsed = stored
-        .filter(|o| o.open)
-        .and_then(|o| o.until)
-        .filter(|until| *until <= now);
+        .and_then(Override::opening_end)
+        .filter(|end| *end <= now);
     let since = times.closed_since(now).max(lapsed);
     // Closed for longer than the schedule looks back: the deadline is long
     // past.
@@ -229,6 +263,15 @@ pub(super) fn timing(
     if let Some(o) = active.filter(|o| o.open) {
         times.set(now, o.until, true);
     }
+    // An opening that a close interrupted counts until its end: devices
+    // keep its grace, and the node opens again if the close lapses first.
+    let interrupted = stored
+        .filter(|o| !o.open)
+        .and_then(|o| o.opened_until)
+        .filter(|end| *end > now);
+    if let Some(end) = interrupted {
+        times.set(now, Some(end), true);
+    }
     let lease_deadline = lease_deadline(&times, stored, rules.grace, now);
     if let Some(o) = active.filter(|o| !o.open) {
         times.set(now, o.until, false);
@@ -244,6 +287,7 @@ pub(super) fn timing(
     };
     let control = match (active, hours) {
         (Some(_), _) => Control::Manual,
+        (None, _) if interrupted.is_some() => Control::Manual,
         (None, Hours::Scheduled | Hours::Unlisted) => Control::Schedule,
         (None, Hours::Unscheduled) => Control::Default,
     };
@@ -280,7 +324,11 @@ pub(super) fn timing(
     let closed_reason = match state {
         NodeState::Open => None,
         NodeState::Closing => {
-            let by_owner = active.is_some_and(|o| o.open && o.until == closes_at);
+            let owner_until = active
+                .filter(|o| o.open)
+                .and_then(|o| o.until)
+                .or(interrupted);
+            let by_owner = owner_until.is_some() && owner_until == closes_at;
             let at = closes_at.map(|at| at.to_string()).unwrap_or_default();
             Some(if by_owner {
                 format!("closing: the owner's opening ends at {at}; no new devices start")
@@ -450,8 +498,10 @@ pub(super) enum Resume {
 /// is like its time running out now, so it is kept with `until = now`:
 /// leases get the grace from that moment, as after any opening. An opening
 /// that already lapsed is kept as it is, for the grace after its end. A
-/// close is dropped: the schedule's deadline for leases is never earlier
-/// than a close's (see [`timing`]).
+/// close that interrupted an opening ends that opening the same way (now,
+/// or when it ran out if that was earlier). Any other close is dropped: the
+/// schedule's deadline for leases is never earlier than a close's (see
+/// [`timing`]).
 pub(super) fn resume(stored: Option<&Override>, now: Timestamp) -> Resume {
     match stored {
         None => Resume::Keep,
@@ -460,7 +510,16 @@ pub(super) fn resume(stored: Option<&Override>, now: Timestamp) -> Resume {
             ..o.clone()
         }),
         Some(o) if o.open => Resume::Keep,
-        Some(_) => Resume::Delete,
+        Some(o) => o.opened_until.map_or(Resume::Delete, |end| {
+            Resume::Replace(Override {
+                open: true,
+                until: Some(end.min(now)),
+                reason: String::new(),
+                evict_at: None,
+                set_at: now,
+                opened_until: None,
+            })
+        }),
     }
 }
 
@@ -574,6 +633,7 @@ mod tests {
             },
             evict_at: (!open).then(|| set_at + mins(10)),
             set_at,
+            opened_until: None,
         }
     }
 
@@ -681,6 +741,7 @@ mod tests {
             reason: String::new(),
             evict_at,
             set_at,
+            opened_until: None,
         }
     }
 
@@ -748,6 +809,252 @@ mod tests {
         assert_eq!(lapsed.state, NodeState::Closed);
         assert_eq!(lapsed.control, Control::Schedule);
         assert_eq!(lapsed.leases_end_at, Some(at("14:10")));
+    }
+
+    /// An owner's command, as the broker stores it.
+    #[derive(Clone, Copy, Debug)]
+    enum Command {
+        /// `farm node open --until <time>`.
+        Open(&'static str),
+        /// `farm node pause --until <time>`, with `--grace <minutes>` or,
+        /// for `None`, `--keep-leases`.
+        Pause(&'static str, Option<i64>),
+        /// `farm node resume`.
+        Resume,
+    }
+
+    /// The node's record after `command` at `now`, as the broker writes it.
+    fn command(stored: Option<Override>, command: Command, now: Timestamp) -> Option<Override> {
+        match command {
+            Command::Open(until) => Some(Override {
+                open: true,
+                until: Some(at(until)),
+                reason: String::new(),
+                evict_at: None,
+                set_at: now,
+                opened_until: None,
+            }),
+            Command::Pause(until, grace) => Some(Override {
+                open: false,
+                until: Some(at(until)),
+                reason: String::new(),
+                evict_at: grace.map(|grace| now + mins(grace)),
+                set_at: now,
+                opened_until: interrupted_opening(stored.as_ref(), rules().grace, now),
+            }),
+            Command::Resume => match resume(stored.as_ref(), now) {
+                Resume::Keep => stored,
+                Resume::Replace(o) => Some(o),
+                Resume::Delete => None,
+            },
+        }
+    }
+
+    /// One row: commands at given times, then the state and the lease
+    /// deadline expected at given times.
+    struct Pair {
+        name: &'static str,
+        commands: &'static [(&'static str, Command)],
+        checks: &'static [(&'static str, NodeState, Option<&'static str>)],
+    }
+
+    const fn pair(
+        name: &'static str,
+        commands: &'static [(&'static str, Command)],
+        checks: &'static [(&'static str, NodeState, Option<&'static str>)],
+    ) -> Pair {
+        Pair {
+            name,
+            commands,
+            checks,
+        }
+    }
+
+    /// Every pair of owner commands (open then pause, pause then open, open
+    /// then resume, pause then resume), each inside the 10:00-12:00 window,
+    /// outside it, and in a grace after an opening ended. The schedule's
+    /// grace is 10 minutes; pauses use 5 so the two can be told apart.
+    const PAIRS: &[Pair] = {
+        use Command::{Open, Pause, Resume};
+        use NodeState::{Closed, Closing, Open as Opened};
+        &[
+            // Open, then pause.
+            pair(
+                "open then pause, inside the window",
+                &[("10:30", Open("14:00")), ("11:00", Pause("11:30", Some(5)))],
+                &[
+                    ("11:01", Closed, Some("11:05")),
+                    ("11:31", Opened, None),
+                    ("13:50", Closing, None),
+                    ("14:05", Closed, Some("14:10")),
+                ],
+            ),
+            pair(
+                "open then pause keeping leases, inside the window",
+                &[("10:30", Open("14:00")), ("11:00", Pause("11:30", None))],
+                &[("11:01", Closed, Some("14:10"))],
+            ),
+            pair(
+                "open then pause, outside the window",
+                &[("12:30", Open("14:00")), ("13:00", Pause("13:30", Some(5)))],
+                &[
+                    ("13:01", Closed, Some("13:05")),
+                    ("13:31", Opened, None),
+                    ("14:05", Closed, Some("14:10")),
+                ],
+            ),
+            pair(
+                "open then pause keeping leases, outside the window",
+                &[("12:30", Open("14:00")), ("13:00", Pause("13:30", None))],
+                &[
+                    ("13:01", Closed, Some("14:10")),
+                    ("14:05", Closed, Some("14:10")),
+                ],
+            ),
+            pair(
+                "open then pause with a grace longer than the opening's",
+                &[
+                    ("12:30", Open("14:00")),
+                    ("13:55", Pause("15:00", Some(30))),
+                ],
+                &[("13:56", Closed, Some("14:10"))],
+            ),
+            pair(
+                "open then pause, in the opening's grace",
+                &[("12:30", Open("14:00")), ("14:03", Pause("14:30", Some(5)))],
+                &[
+                    ("14:04", Closed, Some("14:08")),
+                    ("14:31", Closed, Some("14:10")),
+                ],
+            ),
+            pair(
+                "open then pause keeping leases, in the opening's grace",
+                &[("12:30", Open("14:00")), ("14:03", Pause("14:30", None))],
+                &[("14:04", Closed, Some("14:10"))],
+            ),
+            pair(
+                "open, pause, pause again",
+                &[
+                    ("12:30", Open("14:00")),
+                    ("13:00", Pause("13:30", None)),
+                    ("13:10", Pause("15:00", None)),
+                ],
+                &[
+                    ("13:11", Closed, Some("14:10")),
+                    ("14:30", Closed, Some("14:10")),
+                ],
+            ),
+            // Pause, then open.
+            pair(
+                "pause then open, inside the window",
+                &[("10:30", Pause("11:30", Some(5))), ("10:32", Open("14:00"))],
+                &[("10:33", Opened, None), ("14:05", Closed, Some("14:10"))],
+            ),
+            pair(
+                "pause then open, outside the window",
+                &[("12:30", Pause("15:00", Some(5))), ("13:00", Open("14:00"))],
+                &[("13:01", Opened, None), ("14:05", Closed, Some("14:10"))],
+            ),
+            pair(
+                "pause then open, in the window's grace",
+                &[("12:03", Pause("13:00", None)), ("12:05", Open("13:00"))],
+                &[("12:06", Opened, None), ("13:05", Closed, Some("13:10"))],
+            ),
+            // Open, then resume.
+            pair(
+                "open then resume, inside the window",
+                &[("10:30", Open("14:00")), ("11:00", Resume)],
+                &[("11:01", Opened, None), ("12:05", Closed, Some("12:10"))],
+            ),
+            pair(
+                "open then resume, outside the window",
+                &[("12:30", Open("14:00")), ("13:00", Resume)],
+                &[("13:01", Closed, Some("13:10"))],
+            ),
+            pair(
+                "open then resume, in the opening's grace",
+                &[("12:30", Open("14:00")), ("14:03", Resume)],
+                &[("14:04", Closed, Some("14:10"))],
+            ),
+            // Pause, then resume.
+            pair(
+                "pause then resume, inside the window",
+                &[("10:30", Pause("11:30", Some(5))), ("10:32", Resume)],
+                &[("10:33", Opened, None)],
+            ),
+            pair(
+                "pause then resume, outside the window",
+                &[("12:30", Pause("15:00", Some(5))), ("12:40", Resume)],
+                &[("12:41", Closed, Some("12:10"))],
+            ),
+            pair(
+                "pause then resume, in the window's grace",
+                &[("12:03", Pause("13:00", None)), ("12:05", Resume)],
+                &[("12:06", Closed, Some("12:10"))],
+            ),
+            pair(
+                "pause over an opening then resume, outside the window",
+                &[
+                    ("12:30", Open("14:00")),
+                    ("13:00", Pause("15:00", None)),
+                    ("13:20", Resume),
+                ],
+                &[("13:21", Closed, Some("13:30"))],
+            ),
+            pair(
+                "pause over an opening then resume, in the opening's grace",
+                &[
+                    ("12:30", Open("14:00")),
+                    ("14:03", Pause("15:00", None)),
+                    ("14:05", Resume),
+                ],
+                &[("14:06", Closed, Some("14:10"))],
+            ),
+        ]
+    };
+
+    #[test]
+    fn command_pairs_keep_leases_to_the_right_deadline() {
+        for Pair {
+            name,
+            commands,
+            checks,
+        } in PAIRS
+        {
+            let mut stored = None;
+            for (when, step) in *commands {
+                stored = command(stored, *step, at(when));
+            }
+            for (when, state, leases_end_at) in *checks {
+                let timing = scheduled(at(when), stored.as_ref());
+                assert_eq!(timing.state, *state, "{name}, at {when}: {timing:?}");
+                assert_eq!(
+                    timing.leases_end_at,
+                    leases_end_at.map(at),
+                    "{name}, at {when}: {timing:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_close_keeps_the_record_until_the_opening_it_interrupted_is_spent() {
+        let pause = command(
+            command(None, Command::Open("14:00"), at("12:30")),
+            Command::Pause("13:30", None),
+            at("13:00"),
+        )
+        .unwrap();
+        assert_eq!(pause.opened_until, Some(at("14:00")));
+        assert_eq!(Override::from_items(&pause.to_items()), Some(pause.clone()));
+        let grace = rules().grace;
+        assert!(!pause.spent(at("13:45"), grace), "the opening still holds");
+        assert!(!pause.spent(at("14:09"), grace));
+        assert!(pause.spent(at("14:10"), grace));
+        // A record written without the item reads as before.
+        let mut old = pause.to_items();
+        old.remove("opened_until");
+        assert_eq!(Override::from_items(&old).unwrap().opened_until, None);
     }
 
     #[test]

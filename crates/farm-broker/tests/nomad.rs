@@ -1778,6 +1778,66 @@ plugin "raw_exec" {{
 
         #[tokio::test]
         #[ignore = "needs a nomad binary; see the module docs"]
+        async fn a_pause_over_an_opening_keeps_its_grace() {
+            // The window is hours away; the owner opens the node and a
+            // device starts there.
+            let window = from_now(SignedDuration::from_hours(6));
+            let (farm, node) = start_farm(schedule(
+                "5s",
+                "5s",
+                window,
+                window + SignedDuration::from_hours(1),
+            ))
+            .await;
+            let owner = farm.farm_cli(OWNER_TOKEN);
+            let until = from_now(secs(40));
+            owner.open(&node, &OpenUntil::Until(until)).await.unwrap();
+            let lease = farm.lease(json!({ "device": "fake" })).await;
+            farm.wait_ready(&lease).await;
+
+            // A short pause that keeps leases: the device keeps the
+            // opening's grace instead of the long-past window's.
+            owner
+                .pause(
+                    &node,
+                    &Pause {
+                        for_: Some("5s".to_owned()),
+                        keep_leases: true,
+                        ..Pause::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let paused = farm.node(&node).await;
+            assert_eq!(paused["state"], "closed", "{paused:#}");
+            assert_eq!(ts(&paused["leases_end_at"]), until + secs(5), "{paused:#}");
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let kept = farm.call("get_lease", json!({ "lease_id": lease })).await;
+            assert_eq!(kept["state"], "ready", "{kept:#}");
+
+            // The pause lapses: the opening holds again until its end.
+            let reopened = farm
+                .wait_node(&node, Duration::from_secs(20), |n| n["state"] == "open")
+                .await;
+            assert_eq!(reopened["control"], "manual", "{reopened:#}");
+            assert_eq!(ts(&reopened["closes_at"]), until, "{reopened:#}");
+
+            // Resuming ends the opening now: the grace counts from here.
+            let resumed_at = Timestamp::now();
+            owner.resume(&node).await.unwrap();
+            let ended = farm
+                .wait_for(&lease, Duration::from_secs(30), |l| l["state"] == "ended")
+                .await;
+            assert!(
+                Timestamp::now() >= resumed_at + secs(4),
+                "ended before the grace"
+            );
+            assert_eq!(ended["reason"], "node_closed", "{ended:#}");
+            farm.stop().await;
+        }
+
+        #[tokio::test]
+        #[ignore = "needs a nomad binary; see the module docs"]
         async fn pause_beats_an_open_window_and_lapses() {
             let hour = SignedDuration::from_hours(1);
             let (farm, node) =
