@@ -1,0 +1,24 @@
+# Node schedule for the broker (FARM_SCHEDULE_FILE). Fictional nodes and hours:
+# the real file lives with the deployment, never in this repository.
+#
+# Every node the farm should use must be listed; a node missing here stays
+# closed. Times are wall-clock times in `timezone`.
+
+timezone: Europe/Berlin
+close_margin: 15m # new leases stop this long before a window ends
+grace: 10m # running leases continue this long after it ends
+
+nodes:
+  node-a:
+    windows:
+      - { days: mon-sun, from: "00:00", to: "24:00" } # round the clock
+  node-b:
+    windows:
+      - { days: mon-thu, from: "20:30", to: "07:30" } # through midnight
+      - { days: fri-sun, from: "00:00", to: "24:00" }
+  node-c:
+    windows:
+      - { days: "tue,thu", from: "13:00", to: "18:00" }
+      - { days: sat, from: "09:00", to: "12:30" }
+  node-d:
+    windows: [] # listed, but never open: only `farm node open` opens it

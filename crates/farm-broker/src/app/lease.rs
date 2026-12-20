@@ -307,8 +307,25 @@ fn fill_hint(hint: &str, host: &str, port: u16, address: &str) -> String {
 
 /// Why a lease that has no allocation yet is waiting.
 fn queue_reason(facts: &LeaseFacts<'_>) -> (Reason, String, Option<Timestamp>) {
-    let closed: Vec<&NodeView> = facts.nodes.iter().filter(|n| n.up && !n.open).collect();
-    let down: Vec<&NodeView> = facts.nodes.iter().filter(|n| !n.up).collect();
+    // Only nodes that can run this device matter; a node without a full
+    // record from Nomad counts as one that can.
+    let candidates: Vec<&NodeView> = facts
+        .nodes
+        .iter()
+        .filter(|node| {
+            facts.template.is_none_or(|template| {
+                node.details
+                    .as_ref()
+                    .is_none_or(|details| template.placement.allows(details, node.up))
+            })
+        })
+        .collect();
+    let closed: Vec<&NodeView> = candidates
+        .iter()
+        .copied()
+        .filter(|n| n.up && !n.open)
+        .collect();
+    let down: Vec<&NodeView> = candidates.iter().copied().filter(|n| !n.up).collect();
     let next_open_at = closed.iter().filter_map(|n| n.next_open_at()).min();
     let closed_list = || {
         closed
@@ -397,20 +414,34 @@ fn describe_live(view: &mut LeaseView, facts: &LeaseFacts<'_>, alloc: &AllocStub
         (a, b) => a.or(b),
     };
     view.message = match (node, evict_at) {
-        (Some(node), Some(at)) if Some(at) == view.ends_at => format!(
-            "The device is ready, but node {} is {}; the lease ends at {at}.",
-            node.name,
-            node.closed_reason.as_deref().unwrap_or("closing"),
-        ),
+        (Some(node), Some(at)) => {
+            // The node closed under the lease: say so even when the term
+            // ends first, so the agent knows it cannot renew past `at`.
+            view.reason = Some(Reason::NodeClosed);
+            view.next_open_at = node.next_open_at();
+            format!(
+                "The device is ready, but node {} is {}; the lease ends at {} at the latest.{}",
+                node.name,
+                node.closed_reason.as_deref().unwrap_or("closed"),
+                view.ends_at.unwrap_or(at),
+                reopens(node),
+            )
+        }
         _ => "The device is ready.".to_owned(),
     };
 }
 
-/// Derives the lease's state from the facts.
-pub(super) fn derive(facts: &LeaseFacts<'_>) -> LeaseView {
+/// ` The node reopens at …`, or nothing when that is not known.
+fn reopens(node: &NodeView) -> String {
+    node.next_open_at()
+        .map(|at| format!(" The node reopens at {at}."))
+        .unwrap_or_default()
+}
+
+/// A queued lease with nothing known yet beyond its job.
+fn blank_view(facts: &LeaseFacts<'_>) -> LeaseView {
     let job = facts.job;
-    let record = facts.record;
-    let mut view = LeaseView {
+    LeaseView {
         lease_id: job.id.clone(),
         device: facts.template.map(|t| t.device.clone()).unwrap_or_default(),
         template: job.parent_id.clone(),
@@ -421,7 +452,7 @@ pub(super) fn derive(facts: &LeaseFacts<'_>) -> LeaseView {
         node: None,
         endpoints: Vec::new(),
         requested_at: from_nanos(job.submit_time),
-        ready_at: record.ready_at,
+        ready_at: facts.record.ready_at,
         expires_at: None,
         renewable_until: None,
         ends_at: None,
@@ -429,7 +460,14 @@ pub(super) fn derive(facts: &LeaseFacts<'_>) -> LeaseView {
         next_open_at: None,
         ended_at: None,
         alloc_id: None,
-    };
+    }
+}
+
+/// Derives the lease's state from the facts.
+pub(super) fn derive(facts: &LeaseFacts<'_>) -> LeaseView {
+    let job = facts.job;
+    let record = facts.record;
+    let mut view = blank_view(facts);
     let lost = facts
         .allocs
         .iter()
@@ -454,6 +492,13 @@ pub(super) fn derive(facts: &LeaseFacts<'_>) -> LeaseView {
             .clone()
             .unwrap_or_else(|| default_end_message(reason));
         ended(&mut view, reason, message, record.ended_at);
+        if reason == Reason::NodeClosed {
+            view.next_open_at = view
+                .node
+                .as_deref()
+                .and_then(|name| facts.node(name))
+                .and_then(NodeView::next_open_at);
+        }
     } else if let Some(alloc) = lost {
         ended(
             &mut view,
@@ -533,6 +578,16 @@ fn default_end_message(reason: Reason) -> String {
     .to_owned()
 }
 
+/// Why a device on a closed node was stopped, and when the node reopens.
+fn closed_message(node: &NodeView, device: &str) -> String {
+    format!(
+        "Node {} is {}; {device} was stopped.{}",
+        node.name,
+        node.closed_reason.as_deref().unwrap_or("closed"),
+        reopens(node),
+    )
+}
+
 /// Something the broker must do about a lease.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Action {
@@ -574,17 +629,13 @@ pub(super) fn due(view: &LeaseView, facts: &LeaseFacts<'_>) -> Option<Action> {
         }
         LeaseState::Starting => {
             let alloc = facts.live_alloc()?;
-            if facts
+            if let Some(node) = facts
                 .node(&alloc.node_name)
-                .and_then(|node| node.leases_end_at)
-                .is_some_and(|at| now >= at)
+                .filter(|node| node.leases_end_at.is_some_and(|at| now >= at))
             {
                 return Some(Action::End {
                     reason: Reason::NodeClosed,
-                    message: format!(
-                        "Node {} was closed and the booting device was stopped.",
-                        alloc.node_name
-                    ),
+                    message: closed_message(node, "the booting device"),
                 });
             }
             if facts
@@ -605,18 +656,15 @@ pub(super) fn due(view: &LeaseView, facts: &LeaseFacts<'_>) -> Option<Action> {
             })
         }
         LeaseState::Ready => {
-            let evict_at = view
+            if let Some(node) = view
                 .node
                 .as_deref()
                 .and_then(|name| facts.node(name))
-                .and_then(|node| node.leases_end_at);
-            if evict_at.is_some_and(|at| now >= at) {
+                .filter(|node| node.leases_end_at.is_some_and(|at| now >= at))
+            {
                 return Some(Action::End {
                     reason: Reason::NodeClosed,
-                    message: format!(
-                        "Node {} was closed and the device was stopped.",
-                        view.node.as_deref().unwrap_or_default()
-                    ),
+                    message: closed_message(node, "the device"),
                 });
             }
             view.expires_at
@@ -694,8 +742,9 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use crate::app::nodes::Control;
-    use crate::app::nomad::{AllocatedPort, AllocatedResources, AllocatedShared};
+    use crate::app::nodes::{Control, NodeState};
+    use crate::app::nomad::{AllocatedPort, AllocatedResources, AllocatedShared, DriverInfo, Node};
+    use crate::app::placement::{Placement, attributes};
     use crate::app::template::tests::job as template_job;
 
     fn now() -> Timestamp {
@@ -763,6 +812,11 @@ mod tests {
             status: if up { "ready" } else { "down" }.to_owned(),
             up,
             open,
+            state: if open {
+                NodeState::Open
+            } else {
+                NodeState::Closed
+            },
             control: if open {
                 Control::Default
             } else {
@@ -770,11 +824,34 @@ mod tests {
             },
             closed_reason: (!open).then(|| "closed by the owner".to_owned()),
             next_change_at: (!open).then(|| at(60)),
+            closes_at: None,
+            opens_at: (!open).then(|| at(60)),
             leases_end_at: None,
             memory_total_mb: 8000,
             memory_free_mb: 8000,
             devices: 0,
             public_host: None,
+            details: None,
+        }
+    }
+
+    /// A node record of class `class` that can run the test template.
+    fn details(name: &str, class: &str) -> Node {
+        let mut drivers = BTreeMap::new();
+        drivers.insert(
+            "docker".to_owned(),
+            DriverInfo {
+                detected: true,
+                healthy: true,
+            },
+        );
+        Node {
+            name: name.to_owned(),
+            datacenter: "dc1".to_owned(),
+            class: class.to_owned(),
+            attributes: attributes(&[("kernel.name", "linux"), ("cpu.arch", "amd64")]),
+            drivers,
+            ..Node::default()
         }
     }
 
@@ -1004,10 +1081,15 @@ mod tests {
         case.allocs = vec![alloc("running")];
         case.record = mark_ready(&LeaseRecord::default(), &case.job, "alloc-1", now());
         case.nodes[0].open = false;
+        case.nodes[0].opens_at = Some(at(60));
         case.nodes[0].leases_end_at = Some(at(10));
         let (view, action) = case.run();
+        assert_eq!(view.state, LeaseState::Ready);
+        assert_eq!(view.reason, Some(Reason::NodeClosed));
         assert_eq!(view.ends_at, Some(at(10)));
+        assert_eq!(view.next_open_at, Some(at(60)));
         assert!(view.message.contains("node-a"), "{}", view.message);
+        assert!(view.message.contains("reopens"), "{}", view.message);
         assert_eq!(action, None);
 
         case.now = at(10);
@@ -1019,6 +1101,90 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn schedule_close_ends_the_lease_and_names_the_reopening() {
+        let mut case = Case::new();
+        case.allocs = vec![alloc("running")];
+        case.record = mark_ready(&LeaseRecord::default(), &case.job, "alloc-1", now());
+        case.nodes[0].open = false;
+        case.nodes[0].state = NodeState::Closed;
+        case.nodes[0].control = Control::Schedule;
+        case.nodes[0].closed_reason = Some("closed by its schedule".to_owned());
+        case.nodes[0].opens_at = Some(at(600));
+        case.nodes[0].leases_end_at = Some(at(10));
+        case.now = at(10);
+        let (_, action) = case.run();
+        let Some(Action::End { reason, message }) = action else {
+            panic!("{action:?}");
+        };
+        assert_eq!(reason, Reason::NodeClosed);
+        assert!(message.contains("closed by its schedule"), "{message}");
+        assert!(message.contains(&at(600).to_string()), "{message}");
+
+        case.record = mark_ended(&case.record, reason, message, at(10));
+        let (view, _) = case.run();
+        assert_eq!(view.state, LeaseState::Ended);
+        assert_eq!(view.next_open_at, Some(at(600)));
+    }
+
+    #[test]
+    fn queued_lease_names_the_next_window_of_a_node_that_can_run_it() {
+        let mut case = Case::new();
+        case.template.placement = Placement::from_job(&serde_json::json!({
+            "TaskGroups": [{
+                "Constraints": [{ "LTarget": "${node.class}", "RTarget": "small", "Operand": "=" }],
+                "Tasks": [{ "Driver": "docker" }],
+            }],
+        }));
+        case.placement = Some(nothing_evaluated());
+        let mut small = node("node-small", true, false);
+        small.details = Some(details("node-small", "small"));
+        small.opens_at = Some(at(300));
+        let mut big = node("node-big", true, false);
+        big.details = Some(details("node-big", "big"));
+        big.opens_at = Some(at(30));
+        case.nodes = vec![small, big];
+        let (view, _) = case.run();
+        assert_eq!(view.reason, Some(Reason::NodeClosed));
+        assert_eq!(view.next_open_at, Some(at(300)), "node-big cannot run it");
+        assert!(view.message.contains("node-small"), "{}", view.message);
+        assert!(!view.message.contains("node-big"), "{}", view.message);
+
+        // With no node able to run it, the lease says so.
+        case.nodes.remove(0);
+        let (view, _) = case.run();
+        assert_eq!(view.reason, Some(Reason::NoMatchingNode));
+        assert_eq!(view.next_open_at, None);
+    }
+
+    #[test]
+    fn a_down_node_with_a_stale_unhealthy_driver_is_still_down() {
+        let mut case = Case::new();
+        case.template.placement = Placement::from_job(&serde_json::json!({
+            "TaskGroups": [{ "Tasks": [{ "Driver": "docker" }] }],
+        }));
+        case.placement = Some(nothing_evaluated());
+        let mut down = node("node-a", false, true);
+        let mut record = details("node-a", "small");
+        if let Some(docker) = record.drivers.get_mut("docker") {
+            docker.healthy = false;
+        }
+        down.details = Some(record);
+        case.nodes = vec![down];
+        let (view, _) = case.run();
+        assert_eq!(view.reason, Some(Reason::NodeDown), "{}", view.message);
+
+        // Up with an unhealthy driver, it cannot run the device.
+        case.nodes[0].up = true;
+        let (view, _) = case.run();
+        assert_eq!(
+            view.reason,
+            Some(Reason::NoMatchingNode),
+            "{}",
+            view.message
+        );
     }
 
     #[test]

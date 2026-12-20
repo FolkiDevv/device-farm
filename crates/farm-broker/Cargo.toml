@@ -19,14 +19,17 @@ rmcp = { workspace = true, features = ["macros", "server", "transport-streamable
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+serde_norway.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
 tokio-util.workspace = true
+tower.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+farm-cli = { path = "../farm-cli" }
 rmcp = { workspace = true, features = ["client", "transport-streamable-http-client-reqwest"] }
 
 [lints]

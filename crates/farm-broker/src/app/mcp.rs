@@ -121,6 +121,11 @@ fn next_step(lease: &LeaseView) -> String {
             "The device is booting. Call get_lease with wait_seconds=60 until state is ready."
                 .to_owned()
         }
+        LeaseState::Ready if lease.reason == Some(Reason::NodeClosed) => {
+            "The device's node has closed: finish before ends_at, when the device is stopped \
+             (renewing cannot extend past it), and release_device when done."
+                .to_owned()
+        }
         LeaseState::Ready => {
             "Connect to the endpoints. Renew before expires_at if you need more time, and \
              release_device when done."
@@ -206,7 +211,8 @@ impl FarmMcp {
         description = "Show a lease: state (queued, starting, ready, ended), why it waits or \
         ended (reason, message), and once ready the endpoints to connect to. With \
         wait_seconds (up to 60) the call waits until the lease is ready or ended, so you can \
-        poll in a loop without sleeping yourself."
+        poll in a loop without sleeping yourself. A lease that is already ready answers at \
+        once: wait_seconds does not wait for it to end, so do not loop on it then."
     )]
     async fn get_lease(
         &self,
@@ -277,8 +283,11 @@ impl FarmMcp {
     #[tool(
         name = "farm_status",
         description = "Show the farm: the device types you can lease, and each node: whether \
-        it is up, whether it is open for new devices (and if closed, why and until when), \
-        free memory and running devices. Use it to pick a device type or to judge how long a \
+        it is up; its state (open: takes new devices; closing: its opening ends soon, no new \
+        devices; closed: no new devices, running ones end at leases_end_at); what decides it \
+        (schedule, manual, default or nomad); when it next changes (next_change_at, opens_at, \
+        closes_at); free memory and running devices; and warnings about the schedule file. \
+        Nodes open on a schedule, so use it to pick a device type or to judge how long a \
         queued lease may wait.",
         annotations(read_only_hint = true)
     )]

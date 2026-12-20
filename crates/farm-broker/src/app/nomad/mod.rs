@@ -559,7 +559,36 @@ pub(super) struct NodeResources {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub(super) struct Node {
+    #[serde(rename = "ID")]
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) datacenter: String,
+    #[serde(rename = "NodeClass")]
+    pub(crate) class: String,
+    #[serde(rename = "NodePool")]
+    pub(crate) pool: String,
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) attributes: BTreeMap<String, String>,
     pub(crate) meta: Option<BTreeMap<String, String>>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) drivers: BTreeMap<String, DriverInfo>,
+}
+
+/// Reads `null` as the type's default, as Nomad writes empty maps.
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// Whether a node can run a task driver.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub(super) struct DriverInfo {
+    pub(crate) detected: bool,
+    pub(crate) healthy: bool,
 }
 
 /// Variable metadata from a listing.

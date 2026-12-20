@@ -16,6 +16,7 @@ use serde_json::Value;
 
 use crate::app::duration::parse_duration;
 use crate::app::nomad::{Nomad, NomadError};
+use crate::app::placement::Placement;
 
 /// Dispatch metadata the broker sets on every lease. Templates must accept
 /// these keys in `parameterized.meta_required` or `meta_optional`.
@@ -77,6 +78,8 @@ pub(super) struct Template {
     pub(crate) boot_timeout: Duration,
     /// Memory the device reserves, in MiB (sum over tasks).
     pub(crate) memory_mb: u64,
+    /// Which nodes the job can run on.
+    pub(crate) placement: Placement,
 }
 
 /// Why a template was rejected.
@@ -88,6 +91,14 @@ pub(super) enum TemplateError {
     Nomad { file: String, source: NomadError },
     #[error("template {file}: {source}")]
     Io {
+        file: String,
+        source: std::io::Error,
+    },
+    #[error(
+        "cannot read template values {file}: {source} (a missing values file means the \
+         template's defaults; one that cannot be read stops the broker)"
+    )]
+    Values {
         file: String,
         source: std::io::Error,
     },
@@ -400,6 +411,7 @@ impl Template {
             ready,
             boot_timeout,
             memory_mb,
+            placement: Placement::from_job(job),
         })
     }
 
@@ -457,66 +469,118 @@ fn template_files(dir: &Path) -> Result<Vec<PathBuf>, TemplateError> {
     Ok(files)
 }
 
-/// Reads every template in `dir`, has Nomad parse it with the variable values
-/// from `vars_dir/<name>.vars.hcl` (when present), validates it and registers
-/// it. Fails on the first bad template: a broker with a broken template
-/// should not start half-configured.
-pub(super) async fn load_and_register(
-    nomad: &Nomad,
+/// The variable values for template `stem`: `vars_dir/<stem>.vars.hcl`, or
+/// nothing when that file does not exist (the template's defaults apply).
+/// Any other failure is an error: silently falling back to the defaults
+/// would start devices with a different image or profile than configured.
+fn read_values(vars_dir: &Path, stem: &str) -> Result<String, TemplateError> {
+    let path = vars_dir.join(format!("{stem}.vars.hcl"));
+    match std::fs::read_to_string(&path) {
+        Ok(values) => Ok(values),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            tracing::info!(
+                template = %stem,
+                file = %path.display(),
+                "no values file; the template's defaults apply"
+            );
+            Ok(String::new())
+        }
+        Err(source) => Err(TemplateError::Values {
+            file: path.display().to_string(),
+            source,
+        }),
+    }
+}
+
+/// Checks that the values directory is a directory the broker can reach.
+fn check_values_dir(vars_dir: &Path) -> Result<(), TemplateError> {
+    let error = |source| TemplateError::Values {
+        file: vars_dir.display().to_string(),
+        source,
+    };
+    let metadata = std::fs::metadata(vars_dir).map_err(error)?;
+    if metadata.is_dir() {
+        Ok(())
+    } else {
+        Err(error(std::io::Error::new(
+            std::io::ErrorKind::NotADirectory,
+            "not a directory",
+        )))
+    }
+}
+
+/// A template file and its variable values, read from disk.
+#[derive(Clone, Debug)]
+pub(super) struct Source {
+    file: String,
+    hcl: String,
+    values: String,
+}
+
+/// Reads every template in `dir` with its values from
+/// `vars_dir/<name>.vars.hcl` (when present). Disk errors are final, so this
+/// runs before the broker serves anything.
+pub(super) fn read_sources(
     dir: &Path,
     vars_dir: Option<&Path>,
-) -> Result<Vec<Template>, TemplateError> {
-    let mut templates: Vec<Template> = Vec::new();
+) -> Result<Vec<Source>, TemplateError> {
+    if let Some(vars_dir) = vars_dir {
+        check_values_dir(vars_dir)?;
+    }
+    let mut sources = Vec::new();
     for path in template_files(dir)? {
         let file = path.display().to_string();
-        let io = |source| TemplateError::Io {
+        let hcl = std::fs::read_to_string(&path).map_err(|source| TemplateError::Io {
             file: file.clone(),
             source,
-        };
-        let hcl = std::fs::read_to_string(&path).map_err(io)?;
+        })?;
         let stem = path
             .file_name()
             .and_then(|name| name.to_str())
             .and_then(|name| name.strip_suffix(".nomad.hcl"))
             .unwrap_or_default();
-        let vars = match vars_dir.map(|dir| dir.join(format!("{stem}.vars.hcl"))) {
-            Some(vars_path) if vars_path.is_file() => {
-                std::fs::read_to_string(&vars_path).map_err(io)?
-            }
-            _ => String::new(),
+        let values = match vars_dir {
+            Some(vars_dir) => read_values(vars_dir, stem)?,
+            None => String::new(),
         };
-        let job = nomad
-            .parse_job(&hcl, &vars)
-            .await
-            .map_err(|source| TemplateError::Nomad {
-                file: file.clone(),
-                source,
-            })?;
+        sources.push(Source { file, hcl, values });
+    }
+    if sources.is_empty() {
+        return Err(TemplateError::Invalid {
+            file: dir.display().to_string(),
+            message: "no *.nomad.hcl templates found".to_owned(),
+        });
+    }
+    Ok(sources)
+}
+
+/// Has Nomad parse every template with its values, validates it and
+/// registers it. Fails on the first bad template: a broker with a broken
+/// template should not start half-configured.
+pub(super) async fn register(
+    nomad: &Nomad,
+    sources: &[Source],
+) -> Result<Vec<Template>, TemplateError> {
+    let mut templates: Vec<Template> = Vec::new();
+    for Source { file, hcl, values } in sources {
+        let nomad_error = |source| TemplateError::Nomad {
+            file: file.clone(),
+            source,
+        };
+        let job = nomad.parse_job(hcl, values).await.map_err(nomad_error)?;
         let template = Template::from_job(&job).map_err(|message| TemplateError::Invalid {
             file: file.clone(),
             message,
         })?;
         if templates.iter().any(|known| known.id == template.id) {
             return Err(TemplateError::Invalid {
-                file,
+                file: file.clone(),
                 message: format!("job id {:?} is used by another template", template.id),
             });
         }
-        nomad
-            .register_job(&job)
-            .await
-            .map_err(|source| TemplateError::Nomad {
-                file: file.clone(),
-                source,
-            })?;
+        nomad.register_job(&job).await.map_err(nomad_error)?;
         tracing::info!(template = %template.id, device = %template.device, "registered template");
         templates.push(template);
-    }
-    if templates.is_empty() {
-        return Err(TemplateError::Invalid {
-            file: dir.display().to_string(),
-            message: "no *.nomad.hcl templates found".to_owned(),
-        });
     }
     Ok(templates)
 }
@@ -708,5 +772,41 @@ pub(super) mod tests {
             ids(candidates(&all, "android", Some("arm64"), None)),
             Vec::<String>::new()
         );
+    }
+
+    #[test]
+    fn values_files_are_read_or_refused() {
+        let dir = std::env::temp_dir().join(format!("farm-values-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("good.vars.hcl"), "image = \"pinned\"\n").unwrap();
+        // A path that exists but cannot be read as a file: a directory
+        // stands in for a file without read permission on every platform.
+        std::fs::create_dir_all(dir.join("locked.vars.hcl")).unwrap();
+        std::fs::write(dir.join("binary.vars.hcl"), [0xff, 0xfe, 0x00]).unwrap();
+
+        check_values_dir(&dir).unwrap();
+        assert_eq!(read_values(&dir, "good").unwrap(), "image = \"pinned\"\n");
+        assert_eq!(
+            read_values(&dir, "absent").unwrap(),
+            "",
+            "no file: defaults"
+        );
+        for stem in ["locked", "binary"] {
+            let error = read_values(&dir, stem).unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("{stem}.vars.hcl")) && error.contains("stops the broker"),
+                "{error}"
+            );
+        }
+
+        let missing = check_values_dir(&dir.join("nowhere"))
+            .unwrap_err()
+            .to_string();
+        assert!(missing.contains("nowhere"), "{missing}");
+        let file = check_values_dir(&dir.join("good.vars.hcl"))
+            .unwrap_err()
+            .to_string();
+        assert!(file.contains("not a directory"), "{file}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
