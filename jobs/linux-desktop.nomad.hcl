@@ -12,6 +12,11 @@
 # each other. `farm` has passwordless sudo, and SSH sessions get DISPLAY=:0,
 # so a GUI program started over SSH shows up in VNC.
 #
+# Limits: memory and processes are capped by Nomad. Disk is not: the
+# container's files are on the node's disk, which Docker can cap only on XFS
+# with project quotas. So the desktop itself ends the lease once it has
+# written `disk` MiB (see images/linux-desktop/start.sh and README).
+#
 # Everything that depends on the installation is a variable: set real values
 # in `<FARM_TEMPLATE_VARS_DIR>/linux-desktop.vars.hcl` (see
 # linux-desktop.vars.example.hcl).
@@ -32,6 +37,18 @@ variable "cpu" {
   type        = number
   description = "CPU reserved per desktop, in MHz."
   default     = 2000
+}
+
+variable "pids" {
+  type        = number
+  description = "Most processes and threads per desktop."
+  default     = 2048
+}
+
+variable "disk" {
+  type        = number
+  description = "Most the desktop may write to its file system, in MiB, before the lease ends; 0 for no limit."
+  default     = 8192
 }
 
 variable "screen" {
@@ -129,10 +146,13 @@ job "linux-desktop" {
       config {
         image = var.image
         ports = ["ssh", "vnc"]
+        # Threads count too: Firefox with five tabs peaked at about 520.
+        pids_limit = var.pids
       }
 
       env {
         SCREEN_GEOMETRY = var.screen
+        DISK_LIMIT_MB   = var.disk
       }
 
       resources {

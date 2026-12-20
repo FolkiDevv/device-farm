@@ -11,6 +11,8 @@
 #                    holder as {alloc_id}: every lease has its own secret, and
 #                    none is built into the image.
 #   SCREEN_GEOMETRY  desktop size, 1920x1080 by default.
+#   DISK_LIMIT_MB    how much the desktop may write to its file system, in
+#                    MiB, 8192 by default; 0 for no limit.
 set -euo pipefail
 
 password="${FARM_PASSWORD:-${NOMAD_ALLOC_ID:-}}"
@@ -39,6 +41,34 @@ stop() {
     exit "${1:-0}"
 }
 trap "stop 0" TERM INT
+
+# What the desktop writes lands on the node's disk, which Docker cannot cap
+# there (its quotas need XFS with project quotas), and sudo can write
+# anywhere. So the desktop watches its own file system and stops, ending the
+# lease, once it holds DISK_LIMIT_MB more than at start. It checks every 20
+# seconds, so a fast writer gets past the limit by what it writes in that
+# time; a holder who kills the watch ends the lease the same way.
+disk_limit_mb="${DISK_LIMIT_MB:-8192}"
+if [ "$disk_limit_mb" -gt 0 ]; then
+    (
+        trap - TERM INT
+        set +e
+        # du counts what it can: files that vanish while it runs only make
+        # it complain.
+        used_mb() { nice -n 19 ionice -c 3 du -sxm / 2>/dev/null | cut -f1; }
+        start_mb="$(used_mb)"
+        while sleep 20; do
+            used="$(used_mb)"
+            [ -n "$used" ] || continue
+            written_mb=$((used - start_mb))
+            if [ "$written_mb" -gt "$disk_limit_mb" ]; then
+                echo "the desktop wrote ${written_mb} MiB, over its ${disk_limit_mb} MiB" >&2
+                exit 1
+            fi
+        done
+    ) &
+    pids+=($!)
+fi
 
 # VNC listens only on the loopback interface (agents reach it through noVNC)
 # and asks for the user `farm` and the lease secret, which PAM checks as for
