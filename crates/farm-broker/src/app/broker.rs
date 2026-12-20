@@ -693,7 +693,8 @@ impl Broker {
         Ok(())
     }
 
-    /// Leases from the last reconcile pass, newest first.
+    /// Leases from the last reconcile pass, newest first, without lease
+    /// secrets.
     pub(crate) fn list(&self, holder: Option<&str>, include_ended: bool) -> Vec<LeaseView> {
         // Normalized like the stored label, so the label given to `lease`
         // finds the lease again.
@@ -708,6 +709,7 @@ impl Broker {
             .filter(|lease| include_ended || lease.is_active())
             .filter(|lease| holder.as_ref().is_none_or(|holder| lease.holder == *holder))
             .cloned()
+            .map(LeaseView::without_secrets)
             .collect();
         leases.sort_by_key(|lease| std::cmp::Reverse(lease.requested_at));
         leases

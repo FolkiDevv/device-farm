@@ -477,15 +477,20 @@ plugin "raw_exec" {{
                 let vars = templates.path().join("vars");
                 std::fs::create_dir_all(&jobs).unwrap();
                 std::fs::create_dir_all(&vars).unwrap();
-                for (from, to) in [
-                    ("jobs/android.nomad.hcl", "android.nomad.hcl"),
-                    (
-                        "jobs/testing/fake-device.nomad.hcl",
-                        "fake-device.nomad.hcl",
-                    ),
-                ] {
-                    std::fs::copy(repo_root().join(from), jobs.join(to)).unwrap();
+                // Every shipped template, so the broker checks them all, plus
+                // the fake device the tests lease.
+                for entry in std::fs::read_dir(repo_root().join("jobs")).unwrap() {
+                    let path = entry.unwrap().path();
+                    let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+                    if name.ends_with(".nomad.hcl") {
+                        std::fs::copy(&path, jobs.join(name)).unwrap();
+                    }
                 }
+                std::fs::copy(
+                    repo_root().join("jobs/testing/fake-device.nomad.hcl"),
+                    jobs.join("fake-device.nomad.hcl"),
+                )
+                .unwrap();
                 let fake = PathBuf::from(env!("CARGO_BIN_EXE_farm-fake-device"));
                 std::fs::write(
                     vars.join("fake-device.vars.hcl"),
@@ -862,6 +867,21 @@ plugin "raw_exec" {{
             AGENT_TOKEN, BrokerOptions, ClusterOptions, Farm, OWNER_TOKEN, answers,
         };
 
+        /// The lease secret, the last word of the fake device's hint, goes to
+        /// whoever names the lease and never to listings.
+        fn assert_secret_only_where_named(named: &Value, listed: &Value) {
+            let secret = named["connect"]
+                .as_str()
+                .unwrap()
+                .rsplit(' ')
+                .next()
+                .unwrap();
+            assert_eq!(secret.len(), 36, "{named:#}");
+            let listed = listed["connect"].as_str().unwrap();
+            assert!(!listed.contains(secret), "{listed}");
+            assert!(listed.contains("get_lease"), "{listed}");
+        }
+
         #[tokio::test]
         #[ignore = "needs a nomad binary; see the module docs"]
         #[expect(
@@ -878,10 +898,9 @@ plugin "raw_exec" {{
                 .iter()
                 .map(|d| d["device"].as_str().unwrap())
                 .collect();
-            assert!(
-                devices.contains(&"fake") && devices.contains(&"android"),
-                "{status:#}"
-            );
+            for device in ["fake", "android", "android-tv", "linux-desktop"] {
+                assert!(devices.contains(&device), "{device}: {status:#}");
+            }
             assert_eq!(status["nodes"][0]["up"], true);
             assert_eq!(status["nodes"][0]["open"], true);
 
@@ -947,6 +966,7 @@ plugin "raw_exec" {{
 
             let mine = farm.call("list_leases", json!({ "holder": holder })).await;
             assert_eq!(mine.as_array().unwrap().len(), 1);
+            assert_secret_only_where_named(endpoint, &mine[0]["endpoints"][0]);
             let others = farm
                 .call("list_leases", json!({ "holder": "someone-else" }))
                 .await;
@@ -1119,9 +1139,10 @@ plugin "raw_exec" {{
             assert_eq!(health["state"], "ready", "{health:#}");
             farm.reconnect().await;
             let status = farm.call("farm_status", json!({})).await;
+            // The fake device and every shipped template, each once.
             assert_eq!(
                 status["device_types"].as_array().unwrap().len(),
-                2,
+                4,
                 "{status:#}"
             );
             farm.stop().await;

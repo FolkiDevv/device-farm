@@ -27,6 +27,18 @@ variable "android_version" {
   default     = "14"
 }
 
+variable "vnc" {
+  type        = bool
+  description = "Serve the screen over noVNC. Without a screen the emulator needs noticeably less memory."
+  default     = true
+}
+
+variable "emulator_args" {
+  type        = string
+  description = "Extra emulator arguments (the image's EMULATOR_ADDITIONAL_ARGS), such as \"-cores 4\". A larger guest (-memory) needs memory raised by as much."
+  default     = ""
+}
+
 variable "memory" {
   type        = number
   description = "Memory reserved per device, in MiB. Nomad packs nodes by this number."
@@ -66,8 +78,8 @@ job "android" {
     farm_arch          = "x86_64"
     farm_gpu           = "false"
     farm_preference    = "${var.preference}"
-    farm_description   = "Android ${var.android_version} emulator (x86_64, ${var.device_profile})"
-    farm_endpoints     = "adb,vnc"
+    farm_description   = "Android ${var.android_version} emulator (x86_64, ${var.device_profile})${var.vnc ? "" : ", no screen"}"
+    farm_endpoints     = var.vnc ? "adb,vnc" : "adb"
     farm_hint_adb      = "adb connect {address}"
     farm_hint_vnc      = "open http://{address}/?autoconnect=true in a browser (noVNC)"
     farm_ready         = "exec"
@@ -117,8 +129,12 @@ job "android" {
       port "adb" {
         to = 5555
       }
-      port "vnc" {
-        to = 6080
+      dynamic "port" {
+        for_each = var.vnc ? ["vnc"] : []
+        labels   = [port.value]
+        content {
+          to = 6080
+        }
       }
     }
 
@@ -127,7 +143,10 @@ job "android" {
 
       config {
         image = var.image
-        ports = ["adb", "vnc"]
+        # Several GB: Docker's default of 5 minutes fails the first lease on a
+        # node without the image. boot_timeout bounds the whole start anyway.
+        image_pull_timeout = "30m"
+        ports              = var.vnc ? ["adb", "vnc"] : ["adb"]
         devices = [
           {
             host_path      = "/dev/kvm"
@@ -138,7 +157,11 @@ job "android" {
 
       env {
         EMULATOR_DEVICE = var.device_profile
-        WEB_VNC         = "true"
+        WEB_VNC         = var.vnc ? "true" : "false"
+        # Without a screen there is no X display: the image skips its virtual
+        # screen and the emulator must run without a window.
+        EMULATOR_HEADLESS        = var.vnc ? "false" : "true"
+        EMULATOR_ADDITIONAL_ARGS = trimspace("${var.vnc ? "" : "-no-window"} ${var.emulator_args}")
       }
 
       resources {
@@ -146,8 +169,10 @@ job "android" {
         memory = var.memory
       }
 
-      # Give the emulator a moment to shut down cleanly on release.
-      kill_timeout = "20s"
+      # The image's entrypoint exits on neither SIGINT nor SIGTERM (measured:
+      # Nomad always had to kill it), and a disposable device has nothing to
+      # save. Kill it quickly so that its memory is free for the next lease.
+      kill_timeout = "2s"
     }
   }
 }

@@ -4,9 +4,9 @@ A device farm for coding agents: agents lease Android, Android TV, Windows, Linu
 macOS devices through an MCP server, test their changes on them and hand them back. Devices run
 as Nomad jobs on a few machines, each open to the farm on its own schedule.
 
-Status: the broker and its MCP server work against Nomad, with an Android emulator template and
-a fake device for tests. Nodes open and close on a weekly schedule, and the owner overrides it
-with the `farm` CLI.
+Status: the broker and its MCP server work against Nomad, with templates for Android, Android TV
+and Linux desktop devices (see [Device types](#device-types)) and a fake device for tests. Nodes
+open and close on a weekly schedule, and the owner overrides it with the `farm` CLI.
 
 ## How it works
 
@@ -98,8 +98,9 @@ address (NAT, several interfaces) sets it in its client configuration as node me
 
 ### Network
 
-The broker's tokens guard only the broker. Device ports (adb, VNC and the like) answer anyone
-who reaches them, without credentials, so the nodes' dynamic ports must be reachable only from
+The broker's tokens guard only the broker. Most device ports (adb, the phone's VNC) answer
+anyone who reaches them, without credentials, and the rest ask only for a lease secret that every
+agent can read (see [Access](#access)). So the nodes' dynamic ports must be reachable only from
 the agents' network: a firewall, a VPN or a private interface, with `farm_address` on that
 network. The broker serves plain HTTP; put it behind a TLS-terminating proxy or on such a
 network, since bearer tokens travel with every request.
@@ -333,7 +334,7 @@ The farm-specific parts are keys in the job's `meta` block:
 | `farm_preference`     | no                | Integer; among templates matching a request the highest is used. Default 0.                    |
 | `farm_description`    | no                | One line shown to agents.                                                                      |
 | `farm_endpoints`      | yes               | Comma-separated port labels of the group `network` handed to agents, such as `adb,vnc`.        |
-| `farm_hint_<label>`   | no                | How to connect to that endpoint; `{host}`, `{port}` and `{address}` (`host:port`) are filled in. |
+| `farm_hint_<label>`   | no                | How to connect to that endpoint; `{host}`, `{port}`, `{address}` (`host:port`) and `{alloc_id}` are filled in. The allocation id is a random UUID Nomad makes for each lease, which the task sees as `NOMAD_ALLOC_ID`: a template can use it as the lease secret, a password for the device. Listings (`list_leases`, `GET /api/leases`) show a placeholder in its place. |
 | `farm_ready`          | yes               | `tcp` or `exec`: how the broker decides the device has booted.                                 |
 | `farm_ready_port`     | for `tcp`         | Port label that must accept a TCP connection.                                                  |
 | `farm_ready_task`     | for `exec`        | Task to run the check command in.                                                              |
@@ -344,6 +345,171 @@ The farm-specific parts are keys in the job's `meta` block:
 The broker refuses to start when a template breaks these rules, and names the file and the
 rule. Nomad packs devices on nodes by their `resources`, so a template's `memory` and `cpu` are
 the farm's capacity model: measure them on a real node.
+
+## Device types
+
+The templates in `jobs/` ship in the broker image. Each runs a Docker container on a Linux
+x86_64 node; the address in a lease's endpoints is the node's (or its `farm_address`).
+
+| Device          | Template                  | Image                                                  | Endpoints                       |
+| --------------- | ------------------------- | ------------------------------------------------------ | ------------------------------- |
+| `android`       | `android.nomad.hcl`       | [`budtmo/docker-android`](https://github.com/budtmo/docker-android) | `adb`, `vnc` (unless `vnc = false`) |
+| `android-tv`    | `android-tv.nomad.hcl`    | built on each node from `images/android-tv`, never published | `adb`, `vnc` (unless `vnc = false`) |
+| `linux-desktop` | `linux-desktop.nomad.hcl` | built from `images/linux-desktop`                      | `ssh`, `vnc`                    |
+
+`vnc` is always noVNC: open `http://<address>/?autoconnect=true` in a browser; the Android TV
+and Linux desktop screens ask for a user and the lease secret. The image workflow publishes the
+Linux desktop image with the broker, as `ghcr.io/<owner>/device-farm-linux-desktop`, tagged like
+the broker; pin the tag or digest in the template's `image` variable. The Android TV image is
+never published: each node builds its own (see [Android TV](#android-tv)).
+
+### Android
+
+An Android 14 phone emulator (`Samsung Galaxy S10` profile by default). Agents run
+`adb connect <address>`. Variables: `image`, `device_profile`, `vnc`, `emulator_args` (passed
+as the image's `EMULATOR_ADDITIONAL_ARGS`, such as `-cores 4`; a larger guest, `-memory`, needs
+`memory` raised by as much), `memory`, `cpu`,
+`boot_timeout`, `node_class`. With `vnc = false` the lease has no `vnc` endpoint and the
+emulator runs without a window.
+
+### Android TV
+
+Android 14 TV in the same emulator, 1080p, from the newest Android TV system image Google
+publishes for x86 hosts (`system-images;android-34;android-tv;x86`; newer TV images exist only
+for arm64). The image of `budtmo/docker-android` holds only the phone system image and knows no
+TV profiles, so `images/android-tv` is an image of its own: the emulator, platform-tools and the
+TV system image, each pinned by SHA-256, with a TigerVNC X server and noVNC for the screen.
+
+The image is built on each node and never published. The emulator, platform-tools and the
+system image come under the
+[Android Software Development Kit License Agreement](https://developer.android.com/studio/terms),
+which does not allow redistributing them. Building the image downloads them from Google, and
+accepting that license is the node operator's act:
+
+```sh
+# On the node, in a checkout of this repository, after reading the license:
+ACCEPT_ANDROID_SDK_LICENSE=yes images/android-tv/build.sh   # localhost/device-farm-android-tv:local
+```
+
+The build downloads about 1.5 GB and needs about 15 GB of free disk; the image takes 10.2 GB.
+The template's default `image` is that local tag. Nomad's Docker driver uses an image it finds
+on the node without pulling it, as long as the tag is not `latest` and `force_pull` is off; the
+`localhost/` name makes a node without the image fail the lease at once instead of pulling an
+image of that name from Docker Hub. Nomad must not garbage-collect it either (see
+[Node requirements](#node-requirements)). To update, rebuild under the same tag (running leases
+keep the old image) or under a new one set in `android-tv.vars.hcl`. CI builds the image to
+check it, and never pushes or caches it.
+
+The TV system image is a release build that requires adb authorization, and the emulator
+authorizes only the adb server running next to it. So the `adb` endpoint is that server, not
+the device's adb port, and `adb connect` does not apply:
+
+```sh
+export ADB_SERVER_SOCKET=tcp:<address>   # or adb -H <host> -P <port> ...
+adb devices                              # emulator-5554, the TV
+adb install app.apk
+```
+
+That server serves everyone who reaches the address. `adb kill-server`, or an adb client of
+another server version (platform-tools 37 matches), stops it; the image starts it again within
+a second, and the device still trusts it, but adb commands running at that moment fail. The
+readiness check reaches the server over TCP, so it never starts a server of its own, which would
+listen on the container's loopback interface only and leave the published port dead. The screen
+asks for the user `android` and the lease secret.
+
+Variables: `image`, `vnc`, `emulator_args` (such as `-memory 1536`; a larger guest needs
+`memory` raised by as much), `memory`, `cpu`, `boot_timeout`, `node_class`.
+
+### Linux desktop
+
+Debian 13 with XFCE on a 1920x1080 TigerVNC display. The agent logs in over SSH and VNC as
+`farm`, with the lease secret the `ssh` and `vnc` hints give (see [Access](#access)); after the
+first login an agent may add its key to `~/.ssh/authorized_keys`. Without `sshpass`, a script
+can pass the password with `SSH_ASKPASS` and `SSH_ASKPASS_REQUIRE=force`. `farm` has
+passwordless sudo, and SSH sessions get `DISPLAY=:0`, so a program started over SSH shows up in
+VNC; `xdotool` and `scrot` are installed.
+
+Limits: memory (`memory`), processes and threads (`pids`, 2048 by default; Firefox with five
+tabs peaked at about 520) and disk (`disk`, 8192 MiB by default). Docker cannot cap a container's
+disk on overlay2 over ext4 (`storage_opt` needs XFS with project quotas), so the image watches
+its own file system and stops, ending the lease with reason `exited`, once it holds `disk` MiB
+more than at start. It looks every 20 seconds, so a fast writer gets past the limit by what it
+writes in that time, and root in the container can get around it: it guards against accidents,
+not against a holder. Home and `/tmp` are not tmpfs on purpose: on tmpfs a browser's profile and
+cache (about 110 MB) count against the memory limit, and Firefox was killed at 1024 MiB.
+
+Variables: `image`, `memory`, `cpu`, `pids`, `disk`, `screen`, `boot_timeout`, `node_class`.
+
+### Access
+
+Agents holding the farm's agent token trust each other. The broker has no lease owners:
+`get_lease` shows any lease, its secret included, to whoever names its id, and `list_leases`
+lists the ids (without secrets). A lease secret keeps out whoever reaches a device's ports
+without the token. Each lease has its own (its allocation id), so a leaked secret opens one
+device until its lease ends.
+
+| Endpoint                       | Credentials                  |
+| ------------------------------ | ---------------------------- |
+| `android`: `adb`, `vnc`        | none                         |
+| `android-tv`: `adb`            | none                         |
+| `android-tv`: `vnc`            | user `android`, lease secret |
+| `linux-desktop`: `ssh`, `vnc`  | user `farm`, lease secret    |
+
+VNC uses VeNCrypt Plain: PAM checks the whole secret, where classic VNC authentication would
+use its first 8 characters. Plain sends the secret unencrypted, as the noVNC page and adb travel
+too, so the agents' network should be encrypted, such as a VPN. The secret is not in the
+environment of the desktop session or the emulator.
+
+### Node requirements
+
+- Nomad's Docker driver; the templates need no privileged containers, volumes or extra
+  capabilities.
+- `android` and `android-tv`: `/dev/kvm` on the node, which the Docker driver passes to the
+  container as a device. In a VM that means nested virtualization.
+- Disk for the images, which the node must keep between leases: Docker image garbage collection
+  off in the Nomad client (`plugin "docker" { config { gc { image = false } } }`). With it on,
+  Nomad deletes an image a few minutes after its last lease; `android-tv` cannot be pulled back.
+  Sizes are below.
+- The `android-tv` image, built on the node (see [Android TV](#android-tv)).
+- Containers' outbound network closed by the operator. Devices run on Docker's bridge network
+  and can connect to whatever the node reaches: the node itself (Nomad's API, SSH, other
+  services), its local network, and other devices' ports. A template cannot prevent that, and a
+  Linux desktop has root in its container. Block, for the containers' network (Docker's
+  `DOCKER-USER` chain, or the bridge interface): connections to the node's own addresses, to
+  private ranges other than what devices need, and between containers; leave the Internet open
+  if agents need it.
+
+### Measurements
+
+Measured through the broker on a Linux VM node with nested KVM and no GPU, with the images
+already on the node. An emulator's memory is mostly anonymous: the guest's RAM (2 GB in both
+profiles), which Android fills soon after boot, plus the emulator's own buffers for software
+rendering. The rest of the container's usage is page cache, which the kernel reclaims under the
+limit, but an emulator that keeps less than a few hundred MB of cache thrashes and is killed.
+So `memory` should be the anonymous peak under load plus about 400 MB.
+
+| Device, mode                | Suggested `memory` | Measured                                                  | Ready after start | Stop on release |
+| --------------------------- | ------------------ | --------------------------------------------------------- | ----------------- | --------------- |
+| `android`, screen           | 4096               | about 3.4 GB container peak                               | about 3 min       | 2.6 s           |
+| `android`, no screen        | 4096               | 3.2 GB anonymous before boot ends; 3290 MB is not enough   | -                 | 2.6 s           |
+| `android-tv`, screen        | 4096               | 3.1 GB anonymous idle, 3.5 GB under `monkey`; 3584 MB is not enough | 44-66 s | 3.9 s      |
+| `android-tv`, no screen     | 4096               | 2.9 GB anonymous idle, 3.4 GB under longer `monkey` runs; 3584 MB leaves 0.13 GB of cache | 44-66 s | 3.7 s |
+| `linux-desktop`, idle       | 1024               | 0.13 GB anonymous, 0.3 GB with cache                      | 2 s               | 0.9 s           |
+| `linux-desktop`, Firefox    | 1024               | 0.65 GB anonymous with five tabs, inside a 1024 MB limit; about 520 tasks | -   | -               |
+
+On `android-tv` the screen costs about 0.2 GB, too little to change `memory`: the emulator
+renders the same frames without a window. Ready times grow when other emulators boot on the
+node at the same time (44 s alone, 66 s next to a booting phone). A smaller guest saves about as much as it gives up: `emulator_args = "-memory 1536"`
+on `android-tv` without a screen took about 0.5 GB off while idle, and with the screen a 2750 MiB
+lease booted in about 3 minutes and served adb and VNC (not measured under load). Each figure is per device;
+Nomad places a device only where its whole `memory` is free. "Ready after start" counts from
+the task's start on the node; a lease that waits for room or pulls the image takes longer.
+
+Images, unpacked and as pulled (gzip): `budtmo/docker-android` 8.0 GB; `linux-desktop` 0.8 GB
+and 0.3 GB; `android-tv`, built on the node, 10.2 GB (the system image alone is 8.6 GB). The
+`android` template sets `image_pull_timeout` to 30 minutes: Docker's default of 5 minutes is
+shorter than the first pull of an 8 GB image on a typical connection, and that lease would
+fail.
 
 ## Development
 

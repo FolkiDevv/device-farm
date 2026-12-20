@@ -49,7 +49,7 @@ job "fake-device" {
     farm_device        = "fake"
     farm_description   = "Test device: a process listening on one TCP port"
     farm_endpoints     = "main"
-    farm_hint_main     = "nc {host} {port}"
+    farm_hint_main     = "nc {host} {port}, lease secret {alloc_id}"
     farm_ready         = var.ready_check
     farm_ready_port    = "main"
     farm_ready_task    = "device"

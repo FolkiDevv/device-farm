@@ -1,8 +1,15 @@
 name: Image
 
-# Builds the broker image and publishes it to GitHub Container Registry as
-# ghcr.io/<owner>/<repo>. Publishing happens only for version tags (`v1.2.3`)
-# and manual runs; pull requests that touch the image only build it.
+# Builds the broker image and the device images, and publishes them to GitHub
+# Container Registry: the broker as ghcr.io/<owner>/<repo>, device images as
+# ghcr.io/<owner>/<repo>-<device>. Publishing happens only for version tags
+# (`v1.2.3`) and manual runs; pull requests that touch an image only build it.
+#
+# The Android TV image is only ever built here, to check it: it bundles Android
+# SDK components whose license does not allow redistributing them, so nodes
+# build their own (images/android-tv/build.sh).
+#
+# Actions in this job can write packages: they are pinned by commit.
 
 on:
   push:
@@ -11,6 +18,7 @@ on:
     paths:
       - Dockerfile
       - .dockerignore
+      - images/**
       - .github/workflows/image.yml
   workflow_dispatch:
 
@@ -23,39 +31,67 @@ concurrency:
 
 jobs:
   image:
-    name: Build and publish
+    name: ${{ matrix.publish && 'Build and publish' || 'Build' }} ${{ matrix.name }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: broker
+            context: .
+            suffix: ""
+            cache: true
+            publish: true
+          - name: android-tv
+            context: images/android-tv
+            suffix: -android-tv
+            # Never published, nor cached: the layers hold Android SDK
+            # components (and are about 10 GB unpacked).
+            cache: false
+            publish: false
+            build-args: ACCEPT_ANDROID_SDK_LICENSE=yes
+          - name: linux-desktop
+            context: images/linux-desktop
+            suffix: -linux-desktop
+            cache: true
+            publish: true
     env:
-      PUBLISH: ${{ github.event_name != 'pull_request' }}
+      PUBLISH: ${{ github.event_name != 'pull_request' && matrix.publish }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: docker/setup-buildx-action@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Make room for a large image
+        if: matrix.name == 'android-tv'
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Log in to GitHub Container Registry
         if: env.PUBLISH == 'true'
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Tags and labels
         id: meta
-        uses: docker/metadata-action@v6
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
-          images: ghcr.io/${{ github.repository }}
+          images: ghcr.io/${{ github.repository }}${{ matrix.suffix }}
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=ref,event=branch
             type=sha
-      - uses: docker/build-push-action@v7
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
-          context: .
+          context: ${{ matrix.context }}
+          build-args: ${{ matrix.build-args }}
           platforms: linux/amd64
           push: ${{ env.PUBLISH == 'true' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: ${{ matrix.cache && format('type=gha,scope={0}', matrix.name) || '' }}
+          cache-to: ${{ matrix.cache && format('type=gha,mode=max,scope={0}', matrix.name) || '' }}

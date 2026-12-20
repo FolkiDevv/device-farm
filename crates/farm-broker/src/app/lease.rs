@@ -219,10 +219,29 @@ pub(super) struct LeaseView {
     pub(crate) alloc_id: Option<String>,
 }
 
+/// What listings show in place of a lease secret.
+pub(super) const SECRET_PLACEHOLDER: &str = "<secret: get_lease shows it>";
+
 impl LeaseView {
     /// Whether the lease still holds or waits for a device.
     pub(crate) fn is_active(&self) -> bool {
         self.state != LeaseState::Ended
+    }
+
+    /// The view with the lease secret (`{alloc_id}` in hints) blanked out of
+    /// the connect hints. Listings show every lease, so they carry no
+    /// secrets; only a caller who names the lease sees its secret.
+    pub(crate) fn without_secrets(mut self) -> Self {
+        if let Some(alloc_id) = &self.alloc_id {
+            for connect in self
+                .endpoints
+                .iter_mut()
+                .filter_map(|endpoint| endpoint.connect.as_mut())
+            {
+                *connect = connect.replace(alloc_id.as_str(), SECRET_PLACEHOLDER);
+            }
+        }
+        self
     }
 }
 
@@ -282,7 +301,7 @@ fn endpoints(template: &Template, alloc: &AllocStub, node: Option<&NodeView>) ->
             let connect = spec
                 .hint
                 .as_ref()
-                .map(|hint| fill_hint(hint, &host, port.value, &address));
+                .map(|hint| fill_hint(hint, &host, port.value, &address, &alloc.id));
             Some(Endpoint {
                 name: spec.label.clone(),
                 host,
@@ -294,13 +313,18 @@ fn endpoints(template: &Template, alloc: &AllocStub, node: Option<&NodeView>) ->
         .collect()
 }
 
-/// Fills the `{host}`, `{port}` and `{address}` placeholders of a hint.
+/// Fills the `{host}`, `{port}`, `{address}` and `{alloc_id}` placeholders of a
+/// hint. The allocation id is a random UUID Nomad makes for each lease, which
+/// the task also sees (`NOMAD_ALLOC_ID`): templates use it as the lease
+/// secret, the password for whoever reaches the device's ports.
+/// [`LeaseView::without_secrets`] keeps it out of listings.
 #[expect(
     clippy::literal_string_with_formatting_args,
     reason = "template hint placeholders, not format arguments"
 )]
-fn fill_hint(hint: &str, host: &str, port: u16, address: &str) -> String {
+fn fill_hint(hint: &str, host: &str, port: u16, address: &str, alloc_id: &str) -> String {
     hint.replace("{address}", address)
+        .replace("{alloc_id}", alloc_id)
         .replace("{host}", host)
         .replace("{port}", &port.to_string())
 }
@@ -785,7 +809,7 @@ mod tests {
             client_status: status.to_owned(),
             allocated_resources: Some(AllocatedResources {
                 shared: AllocatedShared {
-                    ports: vec![
+                    ports: Some(vec![
                         AllocatedPort {
                             label: "adb".to_owned(),
                             value: 25555,
@@ -796,7 +820,7 @@ mod tests {
                             value: 25900,
                             host_ip: "192.0.2.10".to_owned(),
                         },
-                    ],
+                    ]),
                 },
                 ..AllocatedResources::default()
             }),
@@ -1045,7 +1069,7 @@ mod tests {
         let mut case = Case::new();
         let mut placed = alloc("running");
         if let Some(resources) = placed.allocated_resources.as_mut() {
-            for port in &mut resources.shared.ports {
+            for port in resources.shared.ports.iter_mut().flatten() {
                 "::1".clone_into(&mut port.host_ip);
             }
         }
@@ -1057,6 +1081,30 @@ mod tests {
         case.nodes[0].public_host = Some("device-host.example.com".to_owned());
         let (view, _) = case.run();
         assert_eq!(view.endpoints[0].address, "device-host.example.com:25555");
+    }
+
+    #[test]
+    fn hints_carry_the_allocation_id() {
+        let mut case = Case::new();
+        case.template.endpoints[1].hint =
+            Some("ssh -p {port} farm@{host}, password {alloc_id}".to_owned());
+        case.allocs = vec![alloc("running")];
+        case.record = mark_ready(&LeaseRecord::default(), &case.job, "alloc-1", now());
+        let (view, _) = case.run();
+        assert_eq!(
+            view.endpoints[1].connect.as_deref(),
+            Some("ssh -p 25900 farm@192.0.2.10, password alloc-1")
+        );
+
+        let listed = view.without_secrets();
+        assert_eq!(
+            listed.endpoints[1].connect.as_deref(),
+            Some("ssh -p 25900 farm@192.0.2.10, password <secret: get_lease shows it>")
+        );
+        assert_eq!(
+            listed.endpoints[0].connect.as_deref(),
+            Some("adb connect 192.0.2.10:25555")
+        );
     }
 
     #[test]

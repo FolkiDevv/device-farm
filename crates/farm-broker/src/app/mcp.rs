@@ -266,7 +266,8 @@ impl FarmMcp {
         name = "list_leases",
         description = "List current leases, newest first. Pass the holder label you gave \
         lease_device to see only yours. Use it to find a lease_id you lost track of; \
-        release leases you no longer need.",
+        release leases you no longer need. Passwords in endpoint hints are left out here; \
+        get_lease shows them.",
         annotations(read_only_hint = true)
     )]
     fn list_leases(
