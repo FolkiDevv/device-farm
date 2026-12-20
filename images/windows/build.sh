@@ -161,10 +161,9 @@ wait_alloc() {
 
 install_done() { [ -f "$data_dir/alloc/$1/install/local/storage/farm-exit" ]; }
 install_screen() {
-    local port
-    port=$(nomad alloc status -namespace "$namespace" -json "$1" |
-        jq -r '.AllocatedResources.Shared.Ports[]? | select(.Label == "web") | "\(.HostIP):\(.Value)"')
-    [ -z "$port" ] || log "the screen is at http://$port/"
+    log "to watch the screen: sudo socat TCP-LISTEN:5900,bind=127.0.0.1,fork" \
+        "UNIX-CONNECT:$data_dir/alloc/$1/install/local/storage/vnc.sock, then VNC to" \
+        "127.0.0.1:5900 on the node"
 }
 capture_done() { [ -f "$data_dir/alloc/$1/alloc/capture/done" ]; }
 

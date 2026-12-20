@@ -11,8 +11,9 @@
 # copied the disk out and stopped the job.
 #
 # User-mode networking (passt) needs neither NET_ADMIN nor /dev/net/tun, so
-# the job asks the node for nothing but /dev/kvm. The `web` port shows the
-# install in a browser (dockur's noVNC viewer).
+# the job asks the node for nothing but /dev/kvm. No port is published: the
+# screen is a VNC socket in `local/storage`, which only root on the node can
+# open (build.sh prints how).
 
 variable "image" {
   type        = string
@@ -88,18 +89,11 @@ job "windows-image-install" {
       value     = "amd64"
     }
 
-    network {
-      port "web" {
-        to = 8006
-      }
-    }
-
     task "install" {
       driver = "docker"
 
       config {
         image = var.image
-        ports = ["web"]
         # Keeps the task, and with it the allocation directory, after dockur.
         entrypoint = ["/usr/bin/tini", "-s", "--", "/bin/sh", "/local/farm-install.sh"]
         devices = [
@@ -171,6 +165,8 @@ job "windows-image-install" {
         DISK_FMT  = "qcow2"
         NETWORK   = "user"
         SAMBA     = "N"
+        WEB       = "N"
+        DISPLAY   = "vnc=unix:/storage/vnc.sock"
         # Nomad reserves the memory. dockur's own check counts the page cache
         # of the downloaded ISO against the container and refuses to start.
         RAM_CHECK = "N"
