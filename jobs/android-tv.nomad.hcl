@@ -34,13 +34,13 @@ variable "image" {
 
 variable "vnc" {
   type        = bool
-  description = "Serve the TV screen over noVNC. Without a screen the emulator needs noticeably less memory."
+  description = "Serve the TV screen over noVNC. Without a screen the emulator needs a little less memory."
   default     = true
 }
 
 variable "emulator_args" {
   type        = string
-  description = "Extra emulator arguments, such as \"-memory 3072 -cores 4\"."
+  description = "Extra emulator arguments, such as \"-memory 1536\" for a smaller guest. A larger guest needs memory raised by as much."
   default     = ""
 }
 

@@ -35,7 +35,7 @@ variable "vnc" {
 
 variable "emulator_args" {
   type        = string
-  description = "Extra emulator arguments (the image's EMULATOR_ADDITIONAL_ARGS), such as \"-memory 3072 -cores 4\"."
+  description = "Extra emulator arguments (the image's EMULATOR_ADDITIONAL_ARGS), such as \"-cores 4\". A larger guest (-memory) needs memory raised by as much."
   default     = ""
 }
 

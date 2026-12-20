@@ -13,7 +13,7 @@
 #                             makes random for each allocation and the broker
 #                             hands to the lease holder as {alloc_id}.
 #   EMULATOR_ADDITIONAL_ARGS  extra emulator arguments, such as
-#                             "-memory 3072 -cores 4".
+#                             "-memory 1536 -cores 4".
 #
 # The TV system image is a release build that requires adb authorization, and
 # the emulator authorizes only the key of the adb server running next to it.
