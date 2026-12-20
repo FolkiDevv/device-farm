@@ -3,8 +3,9 @@
 //! Shows the nodes and overrides their schedules for a limited time
 //! (`farm node pause`, `farm node open`) through the broker's owner API.
 //! The broker's address comes from `FARM_URL` and the owner token from
-//! `FARM_OWNER_TOKEN` (or a file named by `FARM_OWNER_TOKEN_FILE`). Agents
-//! never get this tool or that token.
+//! `FARM_OWNER_TOKEN` (or a file named by `FARM_OWNER_TOKEN_FILE`);
+//! `FARM_CA_FILE` adds a private CA to the trusted ones. Agents never get
+//! this tool or that token.
 
 use std::process::ExitCode;
 
@@ -18,7 +19,7 @@ const ABOUT: &str =
     "The farm owner's tool: see the nodes, pause them or open them outside their schedule.";
 const LONG_ABOUT: &str = "The farm owner's tool: see the nodes, pause them or open them outside their schedule.
 
-Needs FARM_URL (the broker, such as https://farm.example.com) and FARM_OWNER_TOKEN (or FARM_OWNER_TOKEN_FILE). Times are local to this machine: 23:00 (the next time the clock shows it), 2026-05-01 23:00, or RFC 3339. Durations: 30m, 2h, 1h 30m.";
+Needs FARM_URL (the broker, such as https://farm.example.com) and FARM_OWNER_TOKEN (or FARM_OWNER_TOKEN_FILE); FARM_CA_FILE names a PEM file of CA certificates to trust besides the system's, for a broker with a private CA. Times are local to this machine: 23:00 (the next time the clock shows it), 2026-05-01 23:00, or RFC 3339. Durations: 30m, 2h, 1h 30m.";
 
 /// The command line; `--help` shows `ABOUT` and `LONG_ABOUT`.
 #[derive(Debug, Parser)]
@@ -108,7 +109,12 @@ fn client() -> anyhow::Result<Client> {
         std::fs::read_to_string(&path)
             .with_context(|| format!("cannot read FARM_OWNER_TOKEN_FILE {path}"))?
     };
-    Ok(Client::new(&url, &token)?)
+    let ca = env("FARM_CA_FILE")
+        .map(|path| {
+            std::fs::read(&path).with_context(|| format!("cannot read FARM_CA_FILE {path}"))
+        })
+        .transpose()?;
+    Ok(Client::with_roots(&url, &token, ca.as_deref())?)
 }
 
 fn until(raw: &str, now: Timestamp, tz: &TimeZone) -> anyhow::Result<Timestamp> {
