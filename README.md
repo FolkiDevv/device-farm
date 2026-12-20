@@ -4,8 +4,9 @@ A device farm for coding agents: agents lease Android, Android TV, Windows, Linu
 macOS devices through an MCP server, test their changes on them and hand them back. Devices run
 as Nomad jobs on a few machines, each open to the farm on its own schedule.
 
-Status: the broker and its MCP server work against Nomad, with templates for Android, Android TV
-and Linux desktop devices (see [Device types](#device-types)) and a fake device for tests. Nodes
+Status: the broker and its MCP server work against Nomad, with templates for Android (in a
+container, or as a process on a Windows node with a GPU), Android TV, Linux desktop and Windows
+devices (see [Device types](#device-types)) and a fake device for tests. Nodes
 open and close on a weekly schedule, and the owner overrides it with the `farm` CLI.
 
 ## How it works
@@ -18,6 +19,13 @@ only the broker talks to Nomad.
   The broker keeps no database: what Nomad cannot hold in the job (readiness time, renewals, the
   reason a lease ended) lives in Nomad Variables under `farm/leases/`. A broker restart loses
   nothing.
+- **Several templates may offer one device type**, such as Android in a container and Android
+  on a node with a GPU. A request matches them by architecture and GPU; the broker takes the
+  most preferred one that an open node can start at once (up, able to run it, with its memory
+  free), else the most preferred one that some node can run at all (closed, full or down: it
+  queues there), else the most preferred one. Among equals, templates without a GPU come
+  first, so a request that does not ask for a GPU takes a GPU node only when the others are
+  full, closed or down.
 - **Leases are queued by Nomad.** When no node has room, the dispatched job waits in Nomad's
   queue and the broker reports why: `no_capacity`, `node_closed` (with the time the node opens),
   `node_down` or `no_matching_node`. A lease gives up when its wait time runs out.
@@ -331,7 +339,7 @@ The farm-specific parts are keys in the job's `meta` block:
 | `farm_device`         | yes               | Device type agents ask for: lowercase letters, digits, `-`. Several templates may offer one type. |
 | `farm_arch`           | no                | Device architecture, such as `x86_64` or `arm64`; agents may ask for it.                       |
 | `farm_gpu`            | no                | `true` when the device gets a real GPU. Default `false`.                                       |
-| `farm_preference`     | no                | Integer; among templates matching a request the highest is used. Default 0.                    |
+| `farm_preference`     | no                | Integer; templates matching a request are tried highest first (see [How it works](#how-it-works)). Default 0. |
 | `farm_description`    | no                | One line shown to agents.                                                                      |
 | `farm_endpoints`      | yes               | Comma-separated port labels of the group `network` handed to agents, such as `adb,vnc`.        |
 | `farm_hint_<label>`   | no                | How to connect to that endpoint; `{host}`, `{port}`, `{address}` (`host:port`) and `{alloc_id}` are filled in. The allocation id is a random UUID Nomad makes for each lease, which the task sees as `NOMAD_ALLOC_ID`: a template can use it as the lease secret, a password for the device. Listings (`list_leases`, `GET /api/leases`) show a placeholder in its place. |
@@ -349,7 +357,8 @@ the farm's capacity model: measure them on a real node.
 ## Device types
 
 The templates in `jobs/` ship in the broker image. Each runs a Docker container on a Linux
-x86_64 node; the address in a lease's endpoints is the node's (or its `farm_address`).
+x86_64 node, except `android-windows`, a process on a Windows node; the address in a lease's
+endpoints is the node's (or its `farm_address`).
 
 | Device          | Template                  | Image                                                  | Endpoints                       |
 | --------------- | ------------------------- | ------------------------------------------------------ | ------------------------------- |
@@ -357,6 +366,7 @@ x86_64 node; the address in a lease's endpoints is the node's (or its `farm_addr
 | `android-tv`    | `android-tv.nomad.hcl`    | built on each node from `images/android-tv`, never published | `adb`, `vnc` (unless `vnc = false`) |
 | `linux-desktop` | `linux-desktop.nomad.hcl` | built from `images/linux-desktop`                      | `ssh`, `vnc`                    |
 | `windows`       | `windows.nomad.hcl`       | built on each node from `images/windows`, never published | `ssh`, `rdp`                 |
+| `android` (GPU) | `android-windows.nomad.hcl` | the Android SDK on a Windows node, never pulled      | `adb`                           |
 
 `vnc` is always noVNC: open `http://<address>/?autoconnect=true` in a browser; the Android TV
 and Linux desktop screens ask for a user and the lease secret. The image workflow publishes the
@@ -372,6 +382,65 @@ as the image's `EMULATOR_ADDITIONAL_ARGS`, such as `-cores 4`; a larger guest, `
 `memory` raised by as much), `memory`, `cpu`,
 `boot_timeout`, `node_class`. With `vnc = false` the lease has no `vnc` endpoint and the
 emulator runs without a window.
+
+### Android with a GPU (Windows node)
+
+`android-windows.nomad.hcl` offers `android` with `gpu: true`: an Android 14 phone emulator
+that renders with the node's own GPU (`-gpu host`), which an emulator in a container on a VM
+cannot. It runs as a plain process (`raw_exec`) from the Android SDK installed on a Windows
+x86_64 node, under the Windows Hypervisor Platform. Agents run `adb connect <address>`; there is
+no screen endpoint (`adb exec-out screencap -p` takes a screenshot). Agents that ask for a GPU
+get only this template; agents that do not ask get it when the container nodes cannot start an
+Android device at once.
+
+The guest has no network: the emulator's user-mode network runs on the node itself, where the
+guest's host alias is the node's loopback (its adb server and every local service) and any other
+address is the node's LAN and VPN, so the template turns it off (`restrict=on` for Wi-Fi and the
+radio). Apps that need the internet are tested on the container `android`. adb does not use the
+guest network.
+
+Each lease gets its own AVD, adb key and data in the task directory, boots cold with wiped
+data, and leaves nothing behind: Nomad deletes the directory with the allocation, and stopping
+the task stops the emulator and its children. The emulator listens on 127.0.0.1 only;
+after boot, the task relays the `adb` port on the node's `network_interface` to it. The
+emulator serves one adb client at a time, so the template keeps every other adb server off it:
+its ports are outside the range a local adb server scans (5555-5585), and it registers on a
+port of the lease's own that only hangs up (an emulator registers with the adb server on
+`ANDROID_ADB_SERVER_PORT`, 5037 by default, and starts one there when none answers, which then
+holds the device). Once an agent's adb server connects, a second agent cannot; `adb disconnect`
+frees the device. The system image has `ro.adb.secure=0`: any adb key connects.
+
+The node needs:
+
+- the Nomad client running in the signed-in user's session, such as a scheduled task at logon
+  that runs `nomad agent` under `conhost.exe --headless` (no console window): a service runs in
+  session 0, without the GPU;
+- `raw_exec` enabled (`plugin "raw_exec" { config { enabled = true } }`), and nothing else the
+  node user would not run by hand: a Nomad token that may submit jobs runs any command there;
+- node meta `farm_gpu = "true"` and `farm_android_sdk`, the SDK root holding `emulator`,
+  `platform-tools` and the system image the template names (`system_image`); a dedicated SDK keeps
+  the node user's own updates and emulators apart. Install it with `sdkmanager --sdk_root=<root>
+  emulator platform-tools "system-images;android-34;google_apis;x86_64"`, licenses accepted;
+- the Windows Hypervisor Platform (`emulator -accel-check` says WHPX is usable);
+- `network_interface` on the agents' network: the relay listens on that interface's address
+  only. Whatever reaches that address reaches the device, so let only agents in, with the VPN's
+  access rules or the node's firewall (dynamic ports, 20000-32000 by default);
+- the broker's Nomad token with `alloc-node-exec`: the readiness check is an exec into a
+  `raw_exec` task (it reads `local\ready`, which the task writes once the device has booted and
+  the relay listens).
+
+Variables: `system_image`, `android_version`, `guest_memory`, `guest_cpus`, `screen`
+(`WIDTHxHEIGHT@DENSITY`), `emulator_args`, `memory`, `cpu`, `disk`, `boot_timeout`,
+`preference`. Nomad does not cap a `raw_exec` task's memory on Windows, so `memory` is only what
+Nomad packs by: measure it on the node.
+
+Measured on a node with a discrete GPU (emulator 37.3, Android 14 `google_apis` image,
+4 GB guest: the emulator raises a smaller `guest_memory` to that): the guest's renderer is the
+host GPU (`dumpsys SurfaceFlinger`: `Android Emulator OpenGL ES Translator (<the GPU>)`) and
+the GPU driver lists the emulator among its processes, with the Nomad client started at
+logon. Two leases at once were ready about 2 minutes after the request; one emulator peaked at
+4.9 GB working set and 5.9 GB committed under `monkey`, so `memory` is 5120; its task directory
+took 4.1 GB. Through the relay, `adb pull` moved 38 MB in under a second.
 
 ### Android TV
 
@@ -578,6 +647,7 @@ them among those who can open the devices.
 | Endpoint                       | Credentials                  |
 | ------------------------------ | ---------------------------- |
 | `android`: `adb`, `vnc`        | none                         |
+| `android` (GPU): `adb`         | none                         |
 | `android-tv`: `adb`            | none                         |
 | `android-tv`: `vnc`            | user `android`, lease secret |
 | `linux-desktop`: `ssh`, `vnc`  | user `farm`, lease secret    |
@@ -591,9 +661,9 @@ environment of the desktop session or the emulator. Windows holds it only as the
 
 ### Node requirements
 
-- Nomad's Docker driver; the templates need no privileged containers, volumes or extra
-  capabilities.
-- `android`, `android-tv` and `windows`: `/dev/kvm` on the node, which the Docker driver passes
+- Linux nodes: Nomad's Docker driver; the templates need no privileged containers, volumes or extra
+  capabilities. Windows nodes, for `android-windows`: see [Android with a GPU](#android-with-a-gpu-windows-node).
+- `android` (in a container), `android-tv` and `windows`: `/dev/kvm` on the node, which the Docker driver passes
   to the container as a device. In a VM that means nested virtualization.
 - Disk for the images, which the node must keep between leases: Docker image garbage collection
   off in the Nomad client (`plugin "docker" { config { gc { image = false } } }`). With it on,

@@ -448,6 +448,23 @@ pub(super) fn candidates<'a>(
     found
 }
 
+/// Picks the template to dispatch among `candidates` (best first): the best
+/// one that `starts_now` says some node can start at once; else the best one
+/// that `runs_somewhere` says some node, closed, full or down, can run at
+/// all, which then waits in the queue; else the best one. So a request that
+/// names no GPU goes to a GPU node only when the other nodes are full, closed
+/// or down.
+pub(super) fn choose<'a>(
+    candidates: &[&'a Template],
+    starts_now: impl Fn(&Template) -> bool,
+    runs_somewhere: impl Fn(&Template) -> bool,
+) -> Option<&'a Template> {
+    let first = |test: &dyn Fn(&Template) -> bool| candidates.iter().copied().find(|t| test(t));
+    first(&starts_now)
+        .or_else(|| first(&runs_somewhere))
+        .or_else(|| candidates.first().copied())
+}
+
 /// Template files found in a directory: `<dir>/*.nomad.hcl`, sorted.
 fn template_files(dir: &Path) -> Result<Vec<PathBuf>, TemplateError> {
     let io = |source| TemplateError::Io {
@@ -772,6 +789,43 @@ pub(super) mod tests {
             ids(candidates(&all, "android", Some("arm64"), None)),
             Vec::<String>::new()
         );
+    }
+
+    #[test]
+    fn chooses_the_best_template_that_starts_now() {
+        let base = Template::from_job(&job()).unwrap();
+        let gpu = Template {
+            id: "android-gpu".to_owned(),
+            gpu: true,
+            ..base.clone()
+        };
+        let found = [&base, &gpu];
+        let id = |chosen: Option<&Template>| chosen.map(|t| t.id.clone());
+        assert_eq!(
+            id(choose(&found, |_| true, |_| true)),
+            Some("android-docker".to_owned())
+        );
+        assert_eq!(
+            id(choose(&found, |t| t.gpu, |_| true)),
+            Some("android-gpu".to_owned()),
+            "the GPU node takes the request when the others cannot"
+        );
+        assert_eq!(
+            id(choose(&found, |_| false, |_| true)),
+            Some("android-docker".to_owned()),
+            "nowhere to start: the best one queues"
+        );
+        assert_eq!(
+            id(choose(&found, |_| false, |t| t.gpu)),
+            Some("android-gpu".to_owned()),
+            "it queues where some node can run it at all"
+        );
+        assert_eq!(
+            id(choose(&found, |_| false, |_| false)),
+            Some("android-docker".to_owned()),
+            "no node can run any: the best one"
+        );
+        assert_eq!(id(choose(&[], |_| true, |_| true)), None);
     }
 
     #[test]
