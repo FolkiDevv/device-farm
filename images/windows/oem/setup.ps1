@@ -14,7 +14,9 @@
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-Start-Transcript -Path "$PSScriptRoot\setup.log" -Append
+# The log is a convenience: no failure of it may skip the report or the
+# shutdown below.
+try { Start-Transcript -Path "$PSScriptRoot\setup.log" -Append | Out-Null } catch { Write-Output "no transcript: $_" }
 
 function Send-Status([string] $Line) {
     try {
@@ -136,6 +138,6 @@ try {
 } finally {
     Write-Output "farm setup $status"
     Send-Status $status
-    Stop-Transcript
+    try { Stop-Transcript | Out-Null } catch { Write-Output "transcript: $_" }
     & shutdown.exe /s /t 5 /f /d p:4:1
 }
