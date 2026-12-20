@@ -212,8 +212,11 @@ if [ "$mode" = capture ]; then
     qmp '{"execute":"quit"}' >/dev/null || :
     wait "$qemu" || :
     printf 'ram=%q\ncores=%q\n' "$ram" "$cores" >"$out/state.env"
+    touch "$out/done"
     log "saved after $(elapsed): $(du -h --apparent-size "$out/state" | cut -f1) of memory state"
-    exit 0
+    # build.sh copies the files and stops the job: until then, the running
+    # allocation keeps Nomad's garbage collector away from them.
+    exec sleep infinity
 fi
 
 # The lease password, for SSH, Remote Desktop and the console's automatic

@@ -1,8 +1,9 @@
 # Last step of the Windows image build (build.sh skips it with
 # --no-snapshot): boots the freshly built device image once, lets Windows
 # settle, then saves its disk changes and its memory into the allocation
-# directory. build.sh adds them to the image as a second layer, and leases
-# then resume that VM instead of booting Windows.
+# directory, and keeps running until build.sh has added them to the image
+# as a second layer and stopped the job: a running allocation is never
+# garbage collected. Leases then resume that VM instead of booting Windows.
 
 variable "image" {
   type        = string

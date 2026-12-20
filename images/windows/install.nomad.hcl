@@ -4,8 +4,11 @@
 #
 # dockur downloads the ISO from Microsoft, installs Windows with its answer
 # file and runs oem/install.bat at the first logon, which configures the
-# image and shuts Windows down; the container then exits. The disk stays in
-# the task's `local/storage`, where build.sh picks it up.
+# image, reports on the serial console (the task's stdout) and shuts Windows
+# down, whether it succeeded or not. The task then writes dockur's exit code
+# to `local/storage/farm-exit` and keeps running, so that Nomad never
+# collects the allocation directory, and the disk in it, before build.sh has
+# copied the disk out and stopped the job.
 #
 # User-mode networking (passt) needs neither NET_ADMIN nor /dev/net/tun, so
 # the job asks the node for nothing but /dev/kvm. The `web` port shows the
@@ -26,11 +29,6 @@ variable "username" {
   type        = string
   description = "The Windows account agents sign in with."
   default     = "farm"
-}
-
-variable "password" {
-  type        = string
-  description = "Install-time password; every lease replaces it."
 }
 
 variable "admin_public_key" {
@@ -102,6 +100,8 @@ job "windows-image-install" {
       config {
         image = var.image
         ports = ["web"]
+        # Keeps the task, and with it the allocation directory, after dockur.
+        entrypoint = ["/usr/bin/tini", "-s", "--", "/bin/sh", "/local/farm-install.sh"]
         devices = [
           {
             host_path      = "/dev/kvm"
@@ -122,6 +122,22 @@ job "windows-image-install" {
         options {
           checksum = "sha256:${var.openssh_sha256}"
         }
+      }
+
+      # The install account's password is made here and never leaves the
+      # container: leases sign in with the image's key and set their own.
+      template {
+        destination     = "local/farm-install.sh"
+        left_delimiter  = "<<<farm"
+        right_delimiter = "farm>>>"
+        data            = <<-EOF
+          PASSWORD=$(tr -dc A-Za-z0-9 </dev/urandom | head -c 24)
+          export PASSWORD
+          /run/entry.sh
+          echo "$?" >/storage/farm-exit.tmp
+          mv /storage/farm-exit.tmp /storage/farm-exit
+          exec sleep infinity
+        EOF
       }
 
       # Delimiters that the scripts never contain: Nomad renders templates.
@@ -149,7 +165,6 @@ job "windows-image-install" {
       env {
         VERSION   = var.windows_version
         USERNAME  = var.username
-        PASSWORD  = var.password
         RAM_SIZE  = "4G"
         CPU_CORES = "4"
         DISK_SIZE = "64G"
