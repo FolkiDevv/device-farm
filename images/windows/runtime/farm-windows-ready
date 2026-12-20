@@ -1,0 +1,4 @@
+#!/bin/sh
+# The broker's readiness check (farm_ready_command): prints 1 once
+# farm-windows has set the lease password, so SSH and Remote Desktop take it.
+if [ -f /var/lib/farm-windows/ready ]; then echo 1; else echo 0; fi
