@@ -456,7 +456,10 @@ when it ends. Every lease has the same computer name, SSH host key and Remote De
 certificate, so clients should not pin them.
 
 Variables: `windows_version` (shown to agents), `guest_memory`, `guest_cpus`, `memory`, `cpu`,
-`boot_timeout`, `preference`. The image is not one: each node names its own (below).
+`disk`, `boot_timeout` (keep it over 4 minutes, how long the container waits for SSH),
+`preference`. The image is not one: each node names its own (below). A saved VM resumes with
+the memory and vCPUs it was saved with, which `images/windows/capture.nomad.hcl` sets (4 GiB,
+2 vCPUs): `guest_memory` and `guest_cpus` apply only to an image built with `--no-snapshot`.
 
 #### How it runs
 
@@ -472,6 +475,14 @@ SSH answers, the container signs in with a key that only the image holds, sets t
 then the lease secret as the password of `farm`, and reports ready. The container drops all
 Linux capabilities, and QEMU runs in its seccomp sandbox.
 
+The overlay is all a lease writes to the node's disk, and Docker cannot cap it there (overlay2
+needs XFS with project quotas), so the container caps it: every 2 seconds it checks the
+overlay's size on disk, and once that passes `disk` MiB (20480 by default) it stops the VM and
+logs why. The lease ends with reason `exited`, and the overlay goes with the container. The
+guest cannot reach into the container to stop the check, but a fast writer gets past the limit
+by what it writes in 2 seconds. An idle lease's overlay grows by about 0.6 GB in its first five
+minutes (see Measured), so 20 GiB leaves room for installing tools.
+
 Why a container and not Nomad's `qemu` driver: the container needs nothing on the node beyond
 what the Android templates already use (`/dev/kvm`, no capabilities, no Docker volumes), the
 guest's network is the container's, and the image pins QEMU and the UEFI firmware to the ones
@@ -485,7 +496,7 @@ together.
 
 - 4.5 GiB of memory per lease (the template's `memory`): a VM with 4 GiB takes about 4.1 GiB
   with QEMU.
-- Disk: about 16 GB for the image, and per lease what the lease writes (the VM's disk is 64 GB).
+- Disk: about 16 GB for the image, and per lease what the lease writes, up to `disk` MiB.
   The build needs 80 GB free while it runs.
 - The image, built on that node: it is never pushed to a registry, since it holds a Windows
   installation. The node names it in its metadata, as `build.sh` prints at the end:
@@ -498,7 +509,10 @@ together.
   The template runs only on nodes with `farm_windows_image`, and only while the node's CPU
   model (`attr.cpu.modelname`) is `farm_windows_cpu`, the one the saved VM was captured on: a
   saved VM resumes only on that CPU. Until a node qualifies, leases wait as `no_matching_node`.
-  After a CPU change, rebuild on the node and apply the new metadata. Metadata applied this way
+  After a CPU change, rebuild on the node and apply the new metadata. A microcode or kernel
+  update can change the CPU features KVM offers under the same model: if leases then fail to
+  start (`boot_failed` or `boot_timeout`, the task log names the failed state load), rebuild
+  the image. Metadata applied this way
   survives agent restarts; the client configuration's `meta` block works as well.
 
 #### Building the image
@@ -556,7 +570,10 @@ Agents holding the farm's agent token trust each other. The broker has no lease 
 `get_lease` shows any lease, its secret included, to whoever names its id, and `list_leases`
 lists the ids (without secrets). A lease secret keeps out whoever reaches a device's ports
 without the token. Each lease has its own (its allocation id), so a leaked secret opens one
-device until its lease ends.
+device until its lease ends. On the node, the allocation id is no secret: Nomad tokens that
+read jobs in the namespace, root, members of the `docker` group and whoever reads the Nomad
+client's logs and data directory see it, so keep other local users off device nodes or count
+them among those who can open the devices.
 
 | Endpoint                       | Credentials                  |
 | ------------------------------ | ---------------------------- |
