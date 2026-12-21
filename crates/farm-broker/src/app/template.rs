@@ -66,6 +66,9 @@ pub(super) struct Template {
     pub(crate) device: String,
     /// CPU architecture of the device, when it matters.
     pub(crate) arch: Option<String>,
+    /// Offered only to requests that name `arch`, never to those that name
+    /// none.
+    pub(crate) arch_required: bool,
     /// Whether the device gets a real GPU.
     pub(crate) gpu: bool,
     /// Higher wins among templates matching the same request.
@@ -387,6 +390,17 @@ impl Template {
             Some("true") => true,
             Some(other) => return Err(format!("farm_gpu must be true or false, not {other:?}")),
         };
+        let arch = get("farm_arch").map(normalize_arch);
+        let arch_required = match get("farm_arch_required") {
+            None | Some("false") => false,
+            Some("true") if arch.is_some() => true,
+            Some("true") => return Err("farm_arch_required needs farm_arch".to_owned()),
+            Some(other) => {
+                return Err(format!(
+                    "farm_arch_required must be true or false, not {other:?}"
+                ));
+            }
+        };
         let preference = match get("farm_preference") {
             None => 0,
             Some(raw) => raw
@@ -403,7 +417,8 @@ impl Template {
         Ok(Self {
             id: spec.id.clone(),
             device: device.to_owned(),
-            arch: get("farm_arch").map(str::to_owned),
+            arch,
+            arch_required,
             gpu,
             preference,
             description: get("farm_description").unwrap_or(device).to_owned(),
@@ -416,10 +431,13 @@ impl Template {
     }
 
     /// Whether the template serves a request for `device`, optionally pinned
-    /// to an architecture and to GPU devices.
+    /// to an architecture and to GPU devices. A template with
+    /// `arch_required` serves only requests that name its architecture.
     pub(crate) fn matches(&self, device: &str, arch: Option<&str>, gpu: Option<bool>) -> bool {
         self.device == device
-            && arch.is_none_or(|arch| self.arch.as_deref() == Some(arch))
+            && arch.map_or(!self.arch_required, |arch| {
+                self.arch.as_deref() == Some(arch)
+            })
             && gpu.is_none_or(|gpu| self.gpu == gpu)
     }
 }
@@ -429,6 +447,16 @@ fn is_name(value: &str) -> bool {
         && value
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// An arch as templates and requests are compared: lowercase, with
+/// the other common names of the two architectures mapped to theirs.
+pub(super) fn normalize_arch(arch: &str) -> String {
+    match arch.trim().to_lowercase().as_str() {
+        "aarch64" => "arm64".to_owned(),
+        "amd64" | "x64" => "x86_64".to_owned(),
+        other => other.to_owned(),
+    }
 }
 
 /// Orders the templates that match a request, best first: preference, then
@@ -734,6 +762,11 @@ pub(super) mod tests {
             ("/Meta/farm_ready", json!("ping"), "tcp"),
             ("/Meta/farm_device", json!("Android TV"), "lowercase"),
             ("/Meta/farm_gpu", json!("yes"), "farm_gpu"),
+            (
+                "/Meta/farm_arch_required",
+                json!("yes"),
+                "farm_arch_required",
+            ),
         ];
         for (pointer, value, needle) in cases {
             let error = Template::from_job(&with(job(), pointer, value)).unwrap_err();
@@ -788,6 +821,77 @@ pub(super) mod tests {
         assert_eq!(
             ids(candidates(&all, "android", Some("arm64"), None)),
             Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn request_arches_are_normalized() {
+        assert_eq!(normalize_arch(" ARM64 "), "arm64");
+        assert_eq!(normalize_arch("aarch64"), "arm64");
+        assert_eq!(normalize_arch("AMD64"), "x86_64");
+        assert_eq!(normalize_arch("x86_64"), "x86_64");
+        assert_eq!(normalize_arch("riscv64"), "riscv64");
+        let template =
+            Template::from_job(&with(job(), "/Meta/farm_arch", json!("AArch64"))).unwrap();
+        assert_eq!(template.arch.as_deref(), Some("arm64"));
+    }
+
+    #[test]
+    fn a_template_that_requires_its_arch_serves_only_requests_naming_it() {
+        let base = Template::from_job(&job()).unwrap();
+        let arm = Template::from_job(&with(
+            with(job(), "/Meta/farm_arch", json!("arm64")),
+            "/Meta/farm_arch_required",
+            json!("true"),
+        ))
+        .unwrap();
+        assert!(arm.arch_required);
+        let arm = Template {
+            id: "android-arm".to_owned(),
+            preference: 5,
+            ..arm
+        };
+        let all = [base, arm];
+        let ids = |found: Vec<&Template>| found.iter().map(|t| t.id.clone()).collect::<Vec<_>>();
+        assert_eq!(
+            ids(candidates(&all, "android", None, None)),
+            ["android-docker"],
+            "a request without arch never gets it, preference or not"
+        );
+        assert_eq!(
+            ids(candidates(&all, "android", Some("arm64"), None)),
+            ["android-arm"]
+        );
+        assert_eq!(
+            ids(candidates(&all, "android", Some("x86_64"), None)),
+            ["android-docker"]
+        );
+
+        let unpinned = with(job(), "/Meta/farm_arch_required", json!("true"));
+        let unpinned = unpinned
+            .pointer("/Meta")
+            .and_then(Value::as_object)
+            .map(|meta| {
+                let mut meta = meta.clone();
+                meta.remove("farm_arch");
+                with(unpinned.clone(), "/Meta", Value::Object(meta))
+            })
+            .unwrap();
+        assert!(
+            Template::from_job(&unpinned)
+                .unwrap_err()
+                .contains("needs farm_arch")
+        );
+        let blank = with(
+            with(job(), "/Meta/farm_arch", json!(" ")),
+            "/Meta/farm_arch_required",
+            json!("true"),
+        );
+        assert!(
+            Template::from_job(&blank)
+                .unwrap_err()
+                .contains("needs farm_arch"),
+            "a blank farm_arch counts as none"
         );
     }
 

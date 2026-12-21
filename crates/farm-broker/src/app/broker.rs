@@ -74,6 +74,9 @@ pub(super) struct DeviceType {
     pub(crate) template: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) arch: Option<String>,
+    /// Only a lease that names `arch` gets this variant.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) arch_required: bool,
     pub(crate) gpu: bool,
     pub(crate) description: String,
     pub(crate) memory_mb: u64,
@@ -436,9 +439,10 @@ impl Broker {
         let arch = request
             .arch
             .as_deref()
-            .map(str::trim)
+            .map(template::normalize_arch)
             .filter(|a| !a.is_empty());
-        let candidates = template::candidates(&self.inner.templates, &device, arch, request.gpu);
+        let candidates =
+            template::candidates(&self.inner.templates, &device, arch.as_deref(), request.gpu);
         let chosen = {
             // As of the last reconcile pass. The write lock and the memory
             // taken below keep back-to-back requests from all counting on the
@@ -476,7 +480,18 @@ impl Broker {
                 .templates
                 .iter()
                 .filter(|t| t.device == device)
-                .map(|t| format!("arch {} gpu {}", t.arch.as_deref().unwrap_or("any"), t.gpu))
+                .map(|t| {
+                    format!(
+                        "arch {} gpu {}{}",
+                        t.arch.as_deref().unwrap_or("any"),
+                        t.gpu,
+                        if t.arch_required {
+                            " (only when arch names it)"
+                        } else {
+                            ""
+                        }
+                    )
+                })
                 .collect();
             return Err(BrokerError::Invalid(format!(
                 "No {device} device matches that architecture/GPU request. Available variants: {}.",
@@ -775,6 +790,7 @@ impl Broker {
                     device: template.device.clone(),
                     template: template.id.clone(),
                     arch: template.arch.clone(),
+                    arch_required: template.arch_required,
                     gpu: template.gpu,
                     description: template.description.clone(),
                     memory_mb: template.memory_mb,
