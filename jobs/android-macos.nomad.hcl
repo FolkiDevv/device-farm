@@ -377,64 +377,72 @@ job "android-macos" {
                           emulator.kill()
                           emulator.wait()
 
-              # Wait for the boot through an adb server of our own, which reaches the
-              # emulator by address, then stop it: the emulator serves one adb client
-              # at a time, and that is the agent's. The server runs in the foreground,
-              # a child of this task: a daemon would leave the task's process tree and
-              # outlive the lease.
-              adb_server = subprocess.Popen(
-                  [adb, "-P", str(server_port), "nodaemon", "server"],
-                  stdout=subprocess.DEVNULL,
-                  stderr=subprocess.DEVNULL,
-                  stdin=subprocess.DEVNULL,
-              )
-              try:
-                  while True:
-                      if stopping.is_set():
-                          stop_emulator()
-                          return 0
-                      if emulator.poll() is not None:
-                          log("the emulator exited with code %d" % emulator.returncode)
-                          tail_log()
-                          return 1
-                      await loop.run_in_executor(None, adb_run, "connect", serial)
-                      booted = await loop.run_in_executor(
-                          None, adb_run, "-s", serial, "shell", "getprop", "sys.boot_completed"
-                      )
-                      if booted == "1":
-                          break
-                      await asyncio.sleep(2)
-                  renderer = await loop.run_in_executor(
-                      None, adb_run, "-s", serial, "shell", "dumpsys SurfaceFlinger | grep GLES"
+              # Every way out of here, an exception included, stops the emulator.
+              async def boot_and_relay():
+                  # Wait for the boot through an adb server of our own, which reaches the
+                  # emulator by address, then stop it: the emulator serves one adb client
+                  # at a time, and that is the agent's. The server runs in the foreground,
+                  # a child of this task: a daemon would leave the task's process tree and
+                  # outlive the lease.
+                  adb_server = subprocess.Popen(
+                      [adb, "-P", str(server_port), "nodaemon", "server"],
+                      stdout=subprocess.DEVNULL,
+                      stderr=subprocess.DEVNULL,
+                      stdin=subprocess.DEVNULL,
                   )
-                  log("booted; %s" % renderer)
-              finally:
-                  # adb ignores SIGTERM; kill-server asks it to exit.
-                  await loop.run_in_executor(None, adb_run, "kill-server")
                   try:
-                      adb_server.wait(timeout=5)
-                  except subprocess.TimeoutExpired:
-                      adb_server.kill()
-                      adb_server.wait()
+                      while True:
+                          if stopping.is_set():
+                              stop_emulator()
+                              return 0
+                          if emulator.poll() is not None:
+                              log("the emulator exited with code %d" % emulator.returncode)
+                              tail_log()
+                              return 1
+                          await loop.run_in_executor(None, adb_run, "connect", serial)
+                          booted = await loop.run_in_executor(
+                              None, adb_run, "-s", serial, "shell", "getprop", "sys.boot_completed"
+                          )
+                          if booted == "1":
+                              break
+                          await asyncio.sleep(2)
+                      renderer = await loop.run_in_executor(
+                          None, adb_run, "-s", serial, "shell", "dumpsys SurfaceFlinger | grep GLES"
+                      )
+                      log("booted; %s" % renderer)
+                  finally:
+                      # adb ignores SIGTERM; kill-server asks it to exit.
+                      await loop.run_in_executor(None, adb_run, "kill-server")
+                      try:
+                          adb_server.wait(timeout=5)
+                      except subprocess.TimeoutExpired:
+                          adb_server.kill()
+                          adb_server.wait()
 
-              # Relay the adb port from the node's interface to the emulator.
-              server = await asyncio.start_server(relay, relay_host, relay_port)
-              with open(ready_file, "w") as file:
-                  file.write("1")
-              log("ready: adb on %s:%d" % (relay_host, relay_port))
-              while not stopping.is_set() and emulator.poll() is None:
-                  try:
-                      await asyncio.wait_for(stopping.wait(), 1)
-                  except asyncio.TimeoutError:
-                      pass
-              server.close()
-              register.close()
-              if stopping.is_set():
+                  # Relay the adb port from the node's interface to the emulator.
+                  server = await asyncio.start_server(relay, relay_host, relay_port)
+                  with open(ready_file, "w") as file:
+                      file.write("1")
+                  log("ready: adb on %s:%d" % (relay_host, relay_port))
+                  while not stopping.is_set() and emulator.poll() is None:
+                      try:
+                          await asyncio.wait_for(stopping.wait(), 1)
+                      except asyncio.TimeoutError:
+                          pass
+                  server.close()
+                  register.close()
+                  if stopping.is_set():
+                      stop_emulator()
+                      return 0
+                  log("the emulator exited with code %d" % emulator.returncode)
+                  tail_log()
+                  return 1
+
+              try:
+                  return await boot_and_relay()
+              finally:
                   stop_emulator()
-                  return 0
-              log("the emulator exited with code %d" % emulator.returncode)
-              tail_log()
-              return 1
+                  register.close()
 
 
           try:

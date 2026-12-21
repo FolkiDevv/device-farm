@@ -714,7 +714,7 @@ takes no space until the lease writes, and boots the clone cold. Once SSH answer
 in with a key only the node holds, waits for `farm`'s sign-in on the screen, sets the lease secret
 as `farm`'s password (and autologin's, so a reboot inside the lease signs `farm` in again) and
 relays the `ssh` port, on the node's `network_interface`, to the VM. Before that, the guest tries a
-port the task listens on at the node: when it gets through, the node's packet filter is missing,
+port the task listens on at the node, through vmnet's gateway and the node's agent-facing address: when it gets through, the node's packet filter is missing,
 and the task stops the VM and fails the lease. When the lease ends, the task stops the VM and
 deletes the clone; a task that dies first leaves it, and the next lease deletes every `lease-*`
 clone before it clones. A lease starts only after the node's previous `macos` task has exited (a
@@ -836,7 +836,7 @@ nobody answers. Agents check GUI apps by their processes, logs and files.
   block drop in quick on $vmnet_ifs inet6 proto { tcp, udp }
   ```
 
-- `max_kill_timeout` of at least 2m in the client: `macos` takes up to `kill_timeout` 2m to stop
+- `max_kill_timeout` of at least 3m in the client: `macos` takes up to `kill_timeout` 3m to stop
   its VM and delete the clone, and the client caps every task's timeout at 30s by default.
 - A client that dies leaves its executors, with the emulators and VMs below them, running. Have
   whatever starts the client end those processes (and delete leftover `lease-*` clones) before

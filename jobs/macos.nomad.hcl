@@ -410,8 +410,9 @@ job "macos" {
                   # reference VM's password (/etc/kcpassword), so the change waits
                   # for that sign-in, up to 30s; /etc/kcpassword then gets the
                   # secret too, so `farm` signs in again after a reboot. The guest
-                  # also tries a port the task listens on at the node: the node's
-                  # packet filter must keep guests off the node (see README).
+                  # also tries a port the task listens on at the node, on vmnet's
+                  # gateway and on the address agents use: the node's packet filter
+                  # must keep guests off the node (see README).
                   probe = socket.socket()
                   probe.bind(("0.0.0.0", 0))
                   probe.listen(1)
@@ -421,13 +422,15 @@ job "macos" {
                       'echo "console=$(stat -f %Su /dev/console)"; '
                       "gw=$(route -n get default 2>/dev/null | awk '/gateway:/ {print $2}'); "
                       'if [ -z "$gw" ]; then echo "node=unknown: no default route"; exit 3; fi; '
-                      'if nc -z -G 2 "$gw" PROBE_PORT 2>/dev/null; then echo node=open; exit 4; fi; '
+                      'probe=$( (nc -z -G 2 "$gw" PROBE_PORT >/dev/null 2>&1 && echo open) & '
+                      '(nc -z -G 2 RELAY_HOST PROBE_PORT >/dev/null 2>&1 && echo open) & wait ); '
+                      'case "$probe" in *open*) echo node=open; exit 4;; esac; '
                       "echo node=closed; "
                       'sudo -n /usr/bin/dscl . -passwd /Users/farm "$pw" && '
                       'echo "$kc" | /usr/bin/base64 -D | sudo -n /usr/bin/tee /etc/kcpassword >/dev/null && '
                       # Host keys of its own: an earlier lease could have copied the reference VM's.
                       "sudo -n /bin/sh -c 'rm -f /etc/ssh/ssh_host_*; ssh-keygen -A >/dev/null'"
-                  ).replace("PROBE_PORT", str(probe.getsockname()[1]))
+                  ).replace("PROBE_PORT", str(probe.getsockname()[1])).replace("RELAY_HOST", relay_host)
                   lines = "%s\n%s\n" % (secret, kcpassword(secret))
                   guest = None
                   last_error = None
@@ -525,9 +528,10 @@ job "macos" {
         memory = var.memory
       }
 
-      # Stopping the VM and deleting the clone take seconds, a clone still being
-      # made or a VM still booting longer. Needs the client's max_kill_timeout.
-      kill_timeout = "2m"
+      # Stopping the VM and deleting the clone take seconds; a stop that comes
+      # during boot waits for an SSH attempt (45s) and Lume's timeouts (90s).
+      # Needs the client's max_kill_timeout.
+      kill_timeout = "3m"
     }
   }
 }
