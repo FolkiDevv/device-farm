@@ -284,15 +284,18 @@ wait_off
 if "$lume" get "$name" --storage "$storage" >/dev/null 2>&1; then
   log "replacing the earlier $name"
 fi
-# The new VM goes in under a temporary name first, so a failed clone leaves the old one in place.
-rm -f "$storage/$build/.installed" "$storage/$build/.set-up"
+# The new VM is cloned under a temporary name, then renamed (a VM is its directory, named after
+# it): a failed clone leaves the old one, and the build VM for a rerun, in place.
 "$lume" delete "$name-new" --storage "$storage" --force >/dev/null 2>&1 || true
 "$lume" clone "$build" "$name-new" --source-storage "$storage" --dest-storage "$storage"
-if "$lume" get "$name" --storage "$storage" >/dev/null 2>&1; then
-  "$lume" delete "$name" --storage "$storage" --force
+rm -f "$storage/$name-new/.installed" "$storage/$name-new/.set-up"
+rm -rf "$storage/$name-old"
+if [ -d "$storage/$name" ]; then
+  mv "$storage/$name" "$storage/$name-old"
 fi
-"$lume" clone "$name-new" "$name" --source-storage "$storage" --dest-storage "$storage"
-"$lume" delete "$name-new" --storage "$storage" --force
+mv "$storage/$name-new" "$storage/$name"
+rm -rf "$storage/$name-old"
+rm -f "$storage/.$name-new.resize.guard"
 "$lume" delete "$build" --storage "$storage" --force
 rm -f "$storage/$build.log"
 log "done: $name in $storage"

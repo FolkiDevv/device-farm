@@ -390,7 +390,7 @@ impl Template {
             Some("true") => true,
             Some(other) => return Err(format!("farm_gpu must be true or false, not {other:?}")),
         };
-        let arch = get("farm_arch").map(str::to_owned);
+        let arch = get("farm_arch").map(normalize_arch);
         let arch_required = match get("farm_arch_required") {
             None | Some("false") => false,
             Some("true") if arch.is_some() => true,
@@ -449,10 +449,7 @@ fn is_name(value: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
-/// Orders the templates that match a request, best first: preference, then
-/// GPU-less templates first unless a GPU was asked for, so GPU nodes stay
-/// free for the requests that need them.
-/// The arch a request names, in the spelling templates use: lowercase, with
+/// An arch as templates and requests are compared: lowercase, with
 /// the other common names of the two architectures mapped to theirs.
 pub(super) fn normalize_arch(arch: &str) -> String {
     match arch.trim().to_lowercase().as_str() {
@@ -462,6 +459,9 @@ pub(super) fn normalize_arch(arch: &str) -> String {
     }
 }
 
+/// Orders the templates that match a request, best first: preference, then
+/// GPU-less templates first unless a GPU was asked for, so GPU nodes stay
+/// free for the requests that need them.
 pub(super) fn candidates<'a>(
     templates: &'a [Template],
     device: &str,
@@ -831,6 +831,9 @@ pub(super) mod tests {
         assert_eq!(normalize_arch("AMD64"), "x86_64");
         assert_eq!(normalize_arch("x86_64"), "x86_64");
         assert_eq!(normalize_arch("riscv64"), "riscv64");
+        let template =
+            Template::from_job(&with(job(), "/Meta/farm_arch", json!("AArch64"))).unwrap();
+        assert_eq!(template.arch.as_deref(), Some("arm64"));
     }
 
     #[test]

@@ -7,8 +7,9 @@
 # of `farm` to the lease secret and relays the `ssh` port, on the node's
 # `network_interface`, to the VM's SSH. When the task stops, the clone is
 # stopped and deleted. images/macos/build.sh builds the reference VM. A task
-# that dies before deleting its clone leaves it behind; the next lease on the
-# node, the only VM there, deletes every `lease-*` clone before it clones.
+# that dies before deleting its clone leaves it behind; the next task on the
+# node, once it holds the node's VM lock (a file in the VM storage), deletes
+# every `lease-*` clone before it clones.
 #
 # The node needs:
 #
@@ -193,6 +194,7 @@ job "macos" {
           # macos.nomad.hcl. Python 3.9 (the Command Line Tools'), standard library
           # only.
           import asyncio
+          import fcntl
           import json
           import os
           import shutil
@@ -230,13 +232,13 @@ job "macos" {
               print(message, flush=True)
 
 
-          def run(args, stdin=None, timeout=120):
+          def run(args, stdin=None, timeout=120, stderr=subprocess.STDOUT):
               try:
                   done = subprocess.run(
                       args,
                       input=stdin,
                       stdout=subprocess.PIPE,
-                      stderr=subprocess.STDOUT,
+                      stderr=stderr,
                       timeout=timeout,
                   )
               except subprocess.TimeoutExpired:
@@ -250,7 +252,11 @@ job "macos" {
 
           def address():
               """The VM's address once it has one; `lume get` may log before its JSON."""
-              code, out = lume_run("get", name, "--format", "json", timeout=30)
+              code, out = run(
+                  [lume, "get", name, "--format", "json", "--storage", storage],
+                  timeout=30,
+                  stderr=subprocess.DEVNULL,
+              )
               starts = [i for i in (out.find("["), out.find("{")) if i >= 0]
               if code != 0 or not starts:
                   return None
@@ -274,7 +280,7 @@ job "macos" {
 
 
           def remove_leftovers():
-              """Every lease's clone: this task is the node's only VM (vm_slot)."""
+              """Every lease's clone: this task holds the node's VM lock."""
               for entry in sorted(os.listdir(storage)):
                   if entry.startswith("lease-") and os.path.isdir(os.path.join(storage, entry)):
                       if entry != name:
@@ -303,6 +309,23 @@ job "macos" {
                   loop.add_signal_handler(sig, stopping.set)
               # No idle sleep while the VM runs.
               subprocess.Popen(["/usr/bin/caffeinate", "-i", "-w", str(os.getpid())])
+
+              # Nomad frees a stopping allocation's vm_slot at once, while its
+              # task may still be deleting its clone: the next task waits for
+              # the lock, which the kernel drops when a task exits.
+              lock = open(os.path.join(storage, ".farm-vm.lock"), "w")
+              waiting = False
+              while True:
+                  try:
+                      fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                      break
+                  except BlockingIOError:
+                      if stopping.is_set():
+                          return 0
+                      if not waiting:
+                          log("waiting for the node's previous VM to be removed")
+                          waiting = True
+                      await asyncio.sleep(1)
 
               await loop.run_in_executor(None, remove_leftovers)
               free = shutil.disk_usage(storage).free
