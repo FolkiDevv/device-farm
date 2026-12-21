@@ -1193,6 +1193,38 @@ plugin "raw_exec" {{
                 .await
                 .unwrap();
             assert_eq!(health.status().as_u16(), 200);
+            let page = farm
+                .http
+                .get(format!("http://{}/dashboard", farm.addr()))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(page.status().as_u16(), 200);
+            assert!(page.headers().contains_key("content-security-policy"));
+            let html = page.text().await.unwrap();
+            assert!(html.contains("/api/leases"));
+            assert!(!html.contains(OWNER_TOKEN));
+            let metrics = format!("http://{}/api/metrics", farm.addr());
+            let denied = farm
+                .http
+                .get(&metrics)
+                .bearer_auth(AGENT_TOKEN)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(denied.status().as_u16(), 403);
+            let samples: Value = farm
+                .http
+                .get(metrics)
+                .bearer_auth(OWNER_TOKEN)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert!(samples[&node]["uptime"].is_number());
+            assert!(samples[&node]["cpu_percent"].is_number());
             farm.stop().await;
         }
 

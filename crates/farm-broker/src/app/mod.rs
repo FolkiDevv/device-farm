@@ -9,6 +9,7 @@ mod config;
 mod duration;
 mod lease;
 mod mcp;
+mod metrics;
 mod nodes;
 mod nomad;
 mod placement;
