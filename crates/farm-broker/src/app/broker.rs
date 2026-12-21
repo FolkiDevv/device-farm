@@ -439,9 +439,10 @@ impl Broker {
         let arch = request
             .arch
             .as_deref()
-            .map(str::trim)
+            .map(template::normalize_arch)
             .filter(|a| !a.is_empty());
-        let candidates = template::candidates(&self.inner.templates, &device, arch, request.gpu);
+        let candidates =
+            template::candidates(&self.inner.templates, &device, arch.as_deref(), request.gpu);
         let chosen = {
             // As of the last reconcile pass. The write lock and the memory
             // taken below keep back-to-back requests from all counting on the

@@ -143,6 +143,21 @@ job "macos" {
       operator  = "is_set"
     }
 
+    constraint {
+      attribute = "${meta.farm_macos_key}"
+      operator  = "is_set"
+    }
+
+    constraint {
+      attribute = "${meta.farm_lume}"
+      operator  = "is_set"
+    }
+
+    constraint {
+      attribute = "${meta.farm_lume_storage}"
+      operator  = "is_set"
+    }
+
     network {
       # Handed to agents: the relay to the VM's SSH.
       port "ssh" {}
@@ -350,6 +365,13 @@ job "macos" {
                   return 1
 
               # Wait for SSH, then set the lease secret as the password of `farm`.
+              # SSH answers before the login window signs `farm` in with the
+              # reference VM's password (/etc/kcpassword), so the change waits
+              # for that sign-in, up to 30s, and prints who is signed in.
+              set_password = (
+                  "i=0; while [ \"$(stat -f %Su /dev/console)\" != farm ] && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done; "
+                  'stat -f %Su /dev/console; sudo -n /usr/bin/dscl . -passwd /Users/farm "$(cat)"'
+              )
               guest = None
               last_error = None
               while True:
@@ -363,12 +385,15 @@ job "macos" {
                       code, out = await loop.run_in_executor(
                           None,
                           lambda: run(
-                              ["/usr/bin/ssh"] + ssh_options + ["farm@" + guest, 'sudo -n /usr/bin/dscl . -passwd /Users/farm "$(cat)"'],
+                              ["/usr/bin/ssh"] + ssh_options + ["farm@" + guest, set_password],
                               stdin=secret.encode(),
-                              timeout=15,
+                              timeout=45,
                           ),
                       )
                       if code == 0:
+                          console = out.splitlines()[-1] if out else ""
+                          if console != "farm":
+                              log("farm is not signed in on the screen (%s): GUI apps have no session" % console)
                           break
                       # Each new reason once: a key or sudo problem shows in the task log.
                       if out != last_error:

@@ -275,7 +275,7 @@ fi
 log "checking: SSH as farm, sudo, farm signed in, lume disabled"
 ssh_farm 'set -e; sw_vers -productVersion; sudo -n true
 [ "$(stat -f %Su /dev/console)" = farm ]
-! dscl . -authonly lume lume >/dev/null 2>&1
+if dscl . -authonly lume lume >/dev/null 2>&1; then echo "lume still signs in" >&2; exit 1; fi
 dsmemberutil checkmembership -U lume -G admin | grep -q "not a member"
 echo ok'
 ssh_farm 'sudo shutdown -h now' || true

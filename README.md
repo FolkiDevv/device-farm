@@ -726,8 +726,8 @@ tighter limit on a laptop.
 
 The guest reaches the Internet through the Virtualization framework's NAT (vmnet's shared network,
 by default 192.168.64/24). That network also reaches the node's own ports, the node's LAN and its
-VPN, which the template cannot prevent: close it with the node's packet filter, as the deployment's
-pf anchor does (internet only; DHCP and DNS from vmnet's gateway).
+VPN, which the template cannot prevent: close it with the node's packet filter (Internet only; DHCP
+and DNS from vmnet's gateway), as in the example under [macOS nodes](#macos-nodes).
 
 #### Building the reference VM
 
@@ -756,8 +756,7 @@ images/macos/build.sh --lume <lume> --storage <VM directory> --key <private key>
    keep their clones.
 
 The node names the VM, its storage and the key in its metadata (`farm_lume`, `farm_lume_storage`,
-`farm_macos_base`, `farm_macos_key`); until `farm_macos_base` is set, leases wait as
-`no_matching_node`. Rebuild for a newer macOS, after changing `images/macos/`, or when the VM's
+`farm_macos_base`, `farm_macos_key`); until all four are set, leases wait as `no_matching_node`. Rebuild for a newer macOS, after changing `images/macos/`, or when the VM's
 software is too old.
 
 Variables: `macos_version` (shown to agents), `guest_memory`, `guest_cpus`, `min_free_disk`,
@@ -778,14 +777,14 @@ nobody answers. Agents check GUI apps by their processes, logs and files.
 `android-macos` and `macos` run on a Mac with Apple silicon as plain processes, so the node needs:
 
 - the Nomad client in the signed-in user's session, a LaunchAgent: the Virtualization framework and
-  the GPU work for a user, not for a LaunchDaemon. The node stays a laptop: when it sleeps, the
-  client misses its heartbeats and its leases end as `lost`. The tasks keep it from idle sleep
-  while they run, not from sleep with the lid closed on battery.
+  the GPU work for a user, not for a LaunchDaemon. When the Mac sleeps, the client misses its
+  heartbeats and its leases end as `lost`. The tasks keep it from idle sleep while they run, not a
+  laptop from sleep with the lid closed on battery.
 - `raw_exec` enabled, and nothing else the node user would not run by hand: a Nomad token that may
   submit jobs runs any command there.
 - `/usr/bin/python3`: the Command Line Tools (`xcode-select --install`).
-- `network_interface` on the agents' network (with a VPN such as Tailscale, a `utun` whose number
-  changes: find it at each start), `preferred_address_family = "ipv4"`, and `farm_address`. macOS
+- `network_interface` on the agents' network (with a VPN, often a `utun` whose number changes:
+  find it at each start), `preferred_address_family = "ipv4"`, and `farm_address`. macOS
   accepts packets for any of its addresses on any interface, so a host on the LAN can route the VPN
   address to the node: filter the dynamic ports to the VPN's sources with pf.
 - The broker's Nomad token with `alloc-node-exec` (readiness is an exec into a `raw_exec` task).
@@ -794,19 +793,45 @@ nobody answers. Agents check GUI apps by their processes, logs and files.
   that permission (its app declares no local network use, so macOS drops its connections without
   asking): the template and `build.sh` reach the VM with OpenSSH and Python, never `lume ssh`.
 - DHCP on vmnet's network: macOS's `bootpd`, which launchd starts when a request reaches UDP 67.
-  A program that binds UDP 67 itself keeps launchd's socket from binding (an antivirus on a node did,
+  A program that binds UDP 67 itself keeps launchd's socket from binding (security software may,
   with `SO_REUSEPORT`), and then no VM gets an address and `build.sh` fails at Lume's unattended
   setup ("VM IP address not available"). A DHCP server that binds next to it with `SO_REUSEPORT`,
   answers on vmnet's bridges and writes `/var/db/dhcpd_leases` in `bootpd`'s format (Lume reads a
   VM's address there) works instead.
 - DNS for the VMs: vmnet's proxy on the gateway (mDNSResponder). It may answer on the gateway's
-  IPv6 link-local address only (on a node where another program held port 53 on the loopback, its
-  IPv4 socket was missing), which guests learn from vmnet's router adverts: a packet filter that
+  IPv6 link-local address only (when another program holds port 53 on the loopback, its IPv4
+  socket can be missing), which guests learn from vmnet's router adverts: a packet filter that
   closes the guests' IPv6 has to let DNS to that address through. Guests resolve through the node's
   own resolver, filters included.
 - pf on macOS keeps no state unless a rule asks for it: a filter that drops what guests send to the
   node's addresses also drops the replies to the node's own connections to them (SSH, the relay)
   unless the node's outgoing packets on vmnet's bridges keep state.
+- A packet filter that keeps guests to the Internet, such as this pf anchor (the addresses are
+  examples: the agents' network, vmnet's network and its gateway; the ports are Nomad's dynamic
+  ports). Load it at boot from a LaunchDaemon (`pfctl -a com.apple/<name> -f <file>`, then
+  `pfctl -E`): the `com.apple/*` anchors are evaluated by macOS's own `/etc/pf.conf`.
+
+  ```pf
+  vpn         = "192.0.2.0/24"
+  lease_ports = "20000:32000"
+  guests      = "198.51.100.0/24"
+  vmnet_gw    = "198.51.100.1"
+  vmnet_ifs   = "{ bridge100, bridge101, bridge102 }"
+  private     = "{ 0/8, 10/8, 100.64/10, 127/8, 169.254/16, 172.16/12, 192.168/16, 224/4, 240/4 }"
+
+  # Lease ports only from the agents' network.
+  block drop in quick proto { tcp, udp } from ! $vpn to $vpn port $lease_ports
+  # The node's own connections to guests (SSH, relays) and their replies.
+  pass out quick on $vmnet_ifs keep state
+  # DHCP and DNS from vmnet's gateway, DNS also on its IPv6 link-local address.
+  pass in quick on $vmnet_ifs proto udp from any port 68 to any port 67
+  pass in quick proto { tcp, udp } from $guests to $vmnet_gw port 53
+  pass in quick on $vmnet_ifs inet6 proto { tcp, udp } from fe80::/10 to fe80::/10 port 53
+  # Nothing else to the node, its LAN or the VPN; no other IPv6.
+  block drop in quick from $guests to $private
+  block drop in quick on $vmnet_ifs inet6 proto { tcp, udp }
+  ```
+
 - `max_kill_timeout` of at least 2m in the client: `macos` takes up to `kill_timeout` 2m to stop
   its VM and delete the clone, and the client caps every task's timeout at 30s by default.
 - A client that dies leaves its executors, with the emulators and VMs below them, running. Have

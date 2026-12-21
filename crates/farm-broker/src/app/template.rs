@@ -452,6 +452,16 @@ fn is_name(value: &str) -> bool {
 /// Orders the templates that match a request, best first: preference, then
 /// GPU-less templates first unless a GPU was asked for, so GPU nodes stay
 /// free for the requests that need them.
+/// The arch a request names, in the spelling templates use: lowercase, with
+/// the other common names of the two architectures mapped to theirs.
+pub(super) fn normalize_arch(arch: &str) -> String {
+    match arch.trim().to_lowercase().as_str() {
+        "aarch64" => "arm64".to_owned(),
+        "amd64" | "x64" => "x86_64".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
 pub(super) fn candidates<'a>(
     templates: &'a [Template],
     device: &str,
@@ -812,6 +822,15 @@ pub(super) mod tests {
             ids(candidates(&all, "android", Some("arm64"), None)),
             Vec::<String>::new()
         );
+    }
+
+    #[test]
+    fn request_arches_are_normalized() {
+        assert_eq!(normalize_arch(" ARM64 "), "arm64");
+        assert_eq!(normalize_arch("aarch64"), "arm64");
+        assert_eq!(normalize_arch("AMD64"), "x86_64");
+        assert_eq!(normalize_arch("x86_64"), "x86_64");
+        assert_eq!(normalize_arch("riscv64"), "riscv64");
     }
 
     #[test]
