@@ -82,11 +82,14 @@ vm_address() {
     /usr/bin/python3 -I -c '
 import json, sys
 text = sys.stdin.read()
-starts = [i for i in (text.find("["), text.find("{")) if i >= 0]
-try:
-    info = json.loads(text[min(starts):]) if starts else {}
-except ValueError:
-    info = {}
+info = {}
+for i, char in enumerate(text):
+    if char in "[{":
+        try:
+            info = json.JSONDecoder().raw_decode(text, i)[0]
+            break
+        except ValueError:
+            pass
 if isinstance(info, list):
     info = info[0] if info else {}
 print(info.get("ipAddress") or "")

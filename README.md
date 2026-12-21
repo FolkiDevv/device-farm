@@ -720,13 +720,13 @@ deletes the clone; a task that dies first leaves it, and the next lease deletes 
 clone before it clones. A lease starts only after the node's previous `macos` task has exited (a
 lock file in the VM storage): Nomad places the next one as soon as the last one is told to stop. A clone grows with what the lease writes, and Lume cannot cap it, so the
 task does not start below `min_free_disk` MiB free on the volume of the VM storage (50 GiB by
-default) and stops the VM when free space falls below it; the lease ends with reason `exited`. Every lease has the same machine
-identity, MAC address and SSH host key, so clients should not pin them.
+default) and stops the VM when free space falls below it; the lease ends with reason `exited`. Each lease gets SSH host keys of its own,
+made at boot, so clients should not pin them.
 
 One VM per node: the group holds a static port, `vm_slot` (`vm_slot_port`, 19999 by default, outside
 the dynamic range; nothing listens on it), which only one allocation on a node can have, so a
-second lease queues. Apple's license allows two macOS VMs on a Mac besides the host; memory is the
-tighter limit on a laptop.
+second lease queues. Apple's license allows two macOS VMs on a Mac besides the host; memory is usually
+the tighter limit.
 
 The guest reaches the Internet through the Virtualization framework's NAT (vmnet's shared network,
 by default 192.168.64/24). That network also reaches the node's own ports, the node's LAN and its
@@ -782,8 +782,8 @@ nobody answers. Agents check GUI apps by their processes, logs and files.
 
 - the Nomad client in the signed-in user's session, a LaunchAgent: the Virtualization framework and
   the GPU work for a user, not for a LaunchDaemon. When the Mac sleeps, the client misses its
-  heartbeats and its leases end as `lost`. The tasks keep it from idle sleep while they run, not a
-  laptop from sleep with the lid closed on battery.
+  heartbeats and its leases end as `lost`. The tasks keep it from idle sleep while they run, not from
+  sleep that the Mac's user or its lid starts.
 - `raw_exec` enabled, and nothing else the node user would not run by hand: a Nomad token that may
   submit jobs runs any command there.
 - `/usr/bin/python3`: the Command Line Tools (`xcode-select --install`).

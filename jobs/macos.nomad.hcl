@@ -267,12 +267,17 @@ job "macos" {
                   timeout=30,
                   stderr=subprocess.DEVNULL,
               )
-              starts = [i for i in (out.find("["), out.find("{")) if i >= 0]
-              if code != 0 or not starts:
+              if code != 0:
                   return None
-              try:
-                  info = json.loads(out[min(starts):])
-              except ValueError:
+              info = None
+              for i, char in enumerate(out):
+                  if char in "[{":
+                      try:
+                          info = json.JSONDecoder().raw_decode(out, i)[0]
+                          break
+                      except ValueError:
+                          pass
+              if not isinstance(info, (list, dict)):
                   return None
               if isinstance(info, list):
                   info = info[0] if info else {}
@@ -412,9 +417,11 @@ job "macos" {
                   "i=0; while [ \"$(stat -f %Su /dev/console)\" != farm ] && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done; "
                   'echo "console=$(stat -f %Su /dev/console)"; '
                   "gw=$(route -n get default 2>/dev/null | awk '/gateway:/ {print $2}'); "
-                  'if [ -n "$gw" ] && nc -z -G 2 "$gw" PROBE_PORT 2>/dev/null; then echo node=open; else echo node=closed; fi; '
+                  'if [ -z "$gw" ]; then echo node=unknown; elif nc -z -G 2 "$gw" PROBE_PORT 2>/dev/null; then echo node=open; else echo node=closed; fi; '
                   'sudo -n /usr/bin/dscl . -passwd /Users/farm "$pw" && '
-                  'echo "$kc" | /usr/bin/base64 -D | sudo -n /usr/bin/tee /etc/kcpassword >/dev/null'
+                  'echo "$kc" | /usr/bin/base64 -D | sudo -n /usr/bin/tee /etc/kcpassword >/dev/null && '
+                  # Host keys of its own: an earlier lease could have copied the reference VM's.
+                  "sudo -n /bin/sh -c 'rm -f /etc/ssh/ssh_host_*; ssh-keygen -A >/dev/null'"
               ).replace("PROBE_PORT", str(probe.getsockname()[1]))
               lines = "%s\n%s\n" % (secret, kcpassword(secret))
               guest = None
@@ -435,15 +442,18 @@ job "macos" {
                               timeout=45,
                           ),
                       )
-                      if code == 0:
+                      lines_out = out.splitlines()
+                      if code == 0 and "node=open" in lines_out:
+                          stop_vm()
+                          log("the VM reaches the node's own ports: the node's packet filter must keep guests off the node")
+                          return 1
+                      if code == 0 and "node=closed" in lines_out:
                           probe.close()
-                          if "node=open" in out.splitlines():
-                              stop_vm()
-                              log("the VM reaches the node's own ports: the node's packet filter must keep guests off the node")
-                              return 1
-                          if "console=farm" not in out.splitlines():
+                          if "console=farm" not in lines_out:
                               log("farm is not signed in on the screen (%s): GUI apps have no session" % out)
                           break
+                      # The address may be stale (a lease of an earlier VM): look it up again.
+                      guest = None
                       # Each new reason once: a key or sudo problem shows in the task log.
                       if out != last_error:
                           log("setting the password at %s failed: %s" % (guest, out or "exit %d" % code))
@@ -458,13 +468,19 @@ job "macos" {
                       writer.close()
                       return
                   pairs.append(writer)
+                  nonlocal guest
                   try:
                       up_reader, up_writer = await asyncio.open_connection(guest, 22)
-                  except OSError as error:
-                      log("relaying a connection failed: %s" % error)
-                      writer.close()
-                      pairs.remove(writer)
-                      return
+                  except OSError:
+                      # A reboot inside the lease may have brought a new address.
+                      guest = await loop.run_in_executor(None, address) or guest
+                      try:
+                          up_reader, up_writer = await asyncio.open_connection(guest, 22)
+                      except OSError as error:
+                          log("relaying a connection failed: %s" % error)
+                          writer.close()
+                          pairs.remove(writer)
+                          return
                   try:
                       await asyncio.gather(pipe(reader, up_writer), pipe(up_reader, writer))
                   finally:
