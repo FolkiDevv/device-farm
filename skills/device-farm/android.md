@@ -18,3 +18,5 @@ From PowerShell, save binary output with `shell screencap -p /sdcard/shot.png` a
 Name the device with `-s $A` in every command: your adb server may hold other devices.
 
 In Git Bash, prefix commands that name device paths (`/sdcard/...`) with `MSYS_NO_PATHCONV=1`, or Bash rewrites them into Windows paths.
+
+The arm64 emulator (`arch: "arm64"`) runs arm64-v8a code only: an APK whose native libraries are x86 or x86_64 alone fails with `INSTALL_FAILED_NO_MATCHING_ABIS`. Its guest has no network.

@@ -1,0 +1,265 @@
+#!/bin/sh
+# Builds the reference VM of the `macos` template with Lume, on the macOS node that runs it.
+#
+#   images/macos/build.sh --lume <lume binary> --storage <VM directory> --key <private key> \
+#     [--name macos-base] [--ipsw latest|<file.ipsw>] [--disk 60] [--no-clt]
+#
+# Run it as the node's user (the one the Nomad client runs as), not with sudo, while no `macos`
+# lease runs. It installs macOS from Apple's restore image (`latest` is the newest version this
+# Mac can run as a guest; Lume downloads it, about 20 GB, and deletes it afterwards; or a file
+# downloaded before), lets Lume's unattended setup create the user `lume` with SSH on, then:
+#
+# - adds the user `farm`: an administrator with passwordless sudo, signed in at boot (autologin),
+#   who accepts the node's key (--key; made here when missing, its public half goes into the VM);
+# - disables `lume`, whose password is public (no login at all, not an administrator, no SSH,
+#   hidden): macOS will not delete it, and Lume's record of it has no password to change;
+# - turns off sleep, the screen saver, automatic updates and Spotlight indexing, sets UTC;
+# - installs the Command Line Tools (git, clang, python3; skip with --no-clt).
+#
+# Then it shuts the VM down and replaces the VM named --name with it; leases started before keep
+# their clones. The template sets each lease's password and memory and vCPUs.
+set -eu
+
+lume=
+storage=
+key=
+name=macos-base
+ipsw=latest
+disk=60
+clt=yes
+while [ $# -gt 0 ]; do
+  case $1 in
+    --lume) lume=$2; shift 2 ;;
+    --storage) storage=$2; shift 2 ;;
+    --key) key=$2; shift 2 ;;
+    --name) name=$2; shift 2 ;;
+    --ipsw) ipsw=$2; shift 2 ;;
+    --disk) disk=$2; shift 2 ;;
+    --no-clt) clt=no; shift ;;
+    *) echo "unknown argument $1" >&2; exit 2 ;;
+  esac
+done
+[ -n "$lume" ] && [ -n "$storage" ] && [ -n "$key" ] ||
+  { echo "usage: build.sh --lume <lume> --storage <dir> --key <private key> [--name N] [--ipsw latest|FILE] [--disk GB] [--no-clt]" >&2; exit 2; }
+[ "$(uname -s)/$(uname -m)" = Darwin/arm64 ] || { echo "needs macOS on Apple silicon" >&2; exit 1; }
+
+build="$name-build"
+mkdir -p "$storage"
+log() { printf '==> %s\n' "$*"; }
+# SSH goes through the system's OpenSSH, never `lume ssh`: Lume's app bundle declares no local
+# network use, so macOS silently drops its connections to the VM (NECP, "local network" privacy).
+askpass=$(mktemp -t farm-askpass)
+printf '#!/bin/sh\necho lume\n' >"$askpass"
+chmod 700 "$askpass"
+ssh_lume() {
+  SSH_ASKPASS="$askpass" SSH_ASKPASS_REQUIRE=force /usr/bin/ssh -o PubkeyAuthentication=no \
+    -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
+    -o ConnectTimeout=5 "lume@$address" "$@" </dev/null
+}
+in_vm() {
+  for _ in $(seq 1 60); do
+    ssh_lume true 2>/dev/null && break
+    sleep 5
+  done
+  ssh_lume "$@"
+}
+ssh_farm() {
+  /usr/bin/ssh -i "$key" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no \
+    -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=5 "farm@$address" "$@"
+}
+vm_address() {
+  "$lume" get "$build" --storage "$storage" --format json 2>/dev/null |
+    /usr/bin/python3 -I -c '
+import json, sys
+text = sys.stdin.read()
+starts = [i for i in (text.find("["), text.find("{")) if i >= 0]
+info = json.loads(text[min(starts):]) if starts else {}
+if isinstance(info, list):
+    info = info[0] if info else {}
+print(info.get("ipAddress") or "")
+'
+}
+running=
+start_vm() {
+  "$lume" run "$build" --storage "$storage" --display none --vnc disabled \
+    --no-audio-device --no-clipboard-device >"$storage/$build.log" 2>&1 &
+  running=$!
+  address=
+  for _ in $(seq 1 120); do
+    address=$(vm_address)
+    [ -n "$address" ] && break
+    sleep 5
+  done
+  [ -n "$address" ] || { echo "the VM got no address" >&2; exit 1; }
+}
+stop_vm() {
+  [ -n "$running" ] || return 0
+  "$lume" stop "$build" --storage "$storage" >/dev/null 2>&1 || true
+  wait "$running" 2>/dev/null || true
+  running=
+}
+# After a shutdown in the VM: wait for Lume to exit, and stop the VM after two minutes.
+wait_off() {
+  for _ in $(seq 1 60); do
+    kill -0 "$running" 2>/dev/null || break
+    sleep 2
+  done
+  stop_vm
+}
+cleanup() {
+  status=$?
+  stop_vm
+  rm -f "$askpass"
+  if [ "$status" != 0 ]; then
+    echo "build failed; the half-built VM $build is left in $storage for a look (lume delete $build --storage $storage --force)" >&2
+  fi
+}
+trap cleanup EXIT
+
+if [ ! -f "$key" ]; then
+  log "making the node's key $key"
+  mkdir -p "$(dirname "$key")"
+  ssh-keygen -q -t ed25519 -N '' -C farm-node -f "$key"
+fi
+pubkey=$(cat "$key.pub")
+
+# A half-built VM with macOS installed is reused: only the unattended setup runs again. Installing
+# and setting up are separate steps because `create --unattended` deletes the VM when setup fails.
+if [ -f "$storage/$build/config.json" ] && [ -f "$storage/$build/.installed" ]; then
+  log "reusing the installed $build"
+else
+  if "$lume" get "$build" --storage "$storage" >/dev/null 2>&1; then
+    log "deleting an earlier half-built $build"
+    "$lume" delete "$build" --storage "$storage" --force
+  fi
+  log "installing macOS from $ipsw (tens of minutes)"
+  "$lume" create "$build" --os macOS --ipsw "$ipsw" --cpu 4 --memory 6GB \
+    --disk-size "${disk}GB" --storage "$storage"
+  touch "$storage/$build/.installed"
+fi
+if [ -f "$storage/$build/.set-up" ]; then
+  log "reusing the set-up $build"
+else
+  log "unattended setup: skipping Setup Assistant, user lume with SSH"
+  # Lume patches the disk offline, then boots the VM and checks SSH itself, which fails for the
+  # reason above; the patch is what counts, and the first boot below checks SSH with OpenSSH.
+  setup_log="$storage/$build.setup.log"
+  if ! "$lume" setup "$build" --unattended tahoe --storage "$storage" >"$setup_log" 2>&1; then
+    if grep -q "Offline macOS unattended setup completed" "$setup_log" &&
+      grep -q "Health check 'ssh' failed" "$setup_log"; then
+      log "Lume could not reach the VM's SSH itself; checking it with OpenSSH"
+    else
+      cat "$setup_log" >&2
+      exit 1
+    fi
+  fi
+  rm -f "$setup_log"
+  touch "$storage/$build/.set-up"
+fi
+
+log "first boot as lume: adding farm"
+start_vm
+farm_password=$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 32)
+# Autologin reads the password from /etc/kcpassword, XORed with Apple's fixed key (sysadminctl
+# -autologin fails over SSH, error 22).
+kcpassword=$(printf '%s' "$farm_password" | /usr/bin/python3 -I -c '
+import base64, sys
+key = [0x7D, 0x89, 0x52, 0x23, 0xD2, 0xBC, 0xDD, 0xEA, 0xA3, 0xB9, 0x1F]
+data = sys.stdin.buffer.read() + b"\0"
+data += b"\0" * (-len(data) % 12)
+print(base64.b64encode(bytes(b ^ key[i % len(key)] for i, b in enumerate(data))).decode())
+')
+# Runs as root in the VM; idempotent, so a build that failed after it can run it again.
+setup=$(base64 <<EOF
+set -e
+if id farm >/dev/null 2>&1; then
+  dscl . -passwd /Users/farm '$farm_password'
+else
+  sysadminctl -addUser farm -fullName Farm -shell /bin/zsh -password '$farm_password' -admin
+fi
+echo 'farm ALL=(ALL) NOPASSWD: ALL' >/etc/sudoers.d/farm
+chmod 440 /etc/sudoers.d/farm
+mkdir -p /Users/farm/.ssh
+echo '$pubkey' >/Users/farm/.ssh/authorized_keys
+chown farm:staff /Users/farm/.ssh /Users/farm/.ssh/authorized_keys
+chmod 700 /Users/farm/.ssh
+chmod 600 /Users/farm/.ssh/authorized_keys
+echo '$kcpassword' | base64 -D >/etc/kcpassword
+chown root:wheel /etc/kcpassword
+chmod 600 /etc/kcpassword
+defaults write /Library/Preferences/com.apple.loginwindow autoLoginUser farm
+EOF
+)
+# A run that failed later finds farm in place and lume disabled: it runs the script as farm.
+farm_ready=
+for _ in $(seq 1 60); do
+  if ssh_farm true 2>/dev/null; then farm_ready=yes; break; fi
+  ssh_lume true 2>/dev/null && break
+  sleep 5
+done
+if [ -n "$farm_ready" ]; then
+  ssh_farm "sudo /bin/sh -c 'echo $setup | base64 -D | /bin/sh'"
+  ssh_farm 'sudo shutdown -h now' || true
+else
+  # Lume's user and password are lume/lume (public): sudo -S reads it once for the whole script.
+  in_vm "echo lume | sudo -S -p '' /bin/sh -c 'echo $setup | base64 -D | /bin/sh'"
+  in_vm "echo lume | sudo -S -p '' shutdown -h now" || true
+fi
+wait_off
+
+log "second boot as farm: disabling lume, settings"
+start_vm
+# The first boot with farm signed in can take minutes.
+for _ in $(seq 1 120); do
+  ssh_farm true 2>/dev/null && break
+  sleep 5
+done
+ssh_farm true || { echo "no SSH as farm at $address" >&2; exit 1; }
+ssh_farm "set -e
+sudo pwpolicy -u lume disableuser >/dev/null
+if dscl . -read /Groups/com.apple.access_ssh >/dev/null 2>&1; then
+  sudo dseditgroup -o edit -a farm -t user com.apple.access_ssh
+  sudo dseditgroup -o edit -d lume -t user com.apple.access_ssh 2>/dev/null || true
+fi
+sudo dseditgroup -o edit -d lume -t user admin 2>/dev/null || true
+sudo dscl . -create /Users/lume IsHidden 1
+sudo pmset -a sleep 0 displaysleep 0 disksleep 0
+sudo defaults write /Library/Preferences/com.apple.screensaver loginWindowIdleTime 0
+defaults -currentHost write com.apple.screensaver idleTime 0
+sudo softwareupdate --schedule off >/dev/null
+sudo defaults write /Library/Preferences/com.apple.SoftwareUpdate AutomaticCheckEnabled -bool false
+sudo defaults write /Library/Preferences/com.apple.SoftwareUpdate AutomaticDownload -bool false
+sudo defaults write /Library/Preferences/com.apple.SoftwareUpdate AutomaticallyInstallMacOSUpdates -bool false
+sudo defaults write /Library/Preferences/com.apple.commerce AutoUpdate -bool false
+sudo mdutil -a -i off >/dev/null
+sudo ln -sf /usr/share/zoneinfo/UTC /etc/localtime"
+
+if [ "$clt" = yes ]; then
+  log "installing the Command Line Tools"
+  ssh_farm 'set -e
+sudo touch /tmp/.com.apple.dt.CommandLineTools.installondemand.in-progress
+label=$(softwareupdate -l 2>/dev/null | sed -n "s/^\* Label: \(Command Line Tools for Xcode.*\)$/\1/p" | sort -V | tail -1)
+[ -n "$label" ] || { echo "no Command Line Tools in softwareupdate" >&2; exit 1; }
+sudo softwareupdate -i "$label" --verbose >/dev/null
+sudo rm -f /tmp/.com.apple.dt.CommandLineTools.installondemand.in-progress
+git --version'
+fi
+
+log "checking: SSH as farm, sudo, farm signed in, lume disabled"
+ssh_farm 'set -e; sw_vers -productVersion; sudo -n true
+[ "$(stat -f %Su /dev/console)" = farm ]
+! dscl . -authonly lume lume >/dev/null 2>&1
+dsmemberutil checkmembership -U lume -G admin | grep -q "not a member"
+echo ok'
+ssh_farm 'sudo shutdown -h now' || true
+wait_off
+
+if "$lume" get "$name" --storage "$storage" >/dev/null 2>&1; then
+  log "replacing the earlier $name"
+  "$lume" delete "$name" --storage "$storage" --force
+fi
+rm -f "$storage/$build/.installed" "$storage/$build/.set-up"
+"$lume" clone "$build" "$name" --source-storage "$storage" --dest-storage "$storage"
+"$lume" delete "$build" --storage "$storage" --force
+rm -f "$storage/$build.log"
+log "done: $name in $storage"

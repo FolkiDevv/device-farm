@@ -37,7 +37,8 @@ release. A lease ends by itself when its term runs out.";
 pub(super) struct LeaseDeviceParams {
     /// Device type, such as `android`. `farm_status` lists the available types.
     pub(crate) device: String,
-    /// CPU architecture, such as `x86_64` or `arm64`. Omit unless your test needs one.
+    /// CPU architecture, such as `x86_64` or `arm64`. Omit unless your test needs one; a variant
+    /// with `arch_required` in `farm_status` comes only to requests that name its arch.
     #[serde(default)]
     pub(crate) arch: Option<String>,
     /// true to require a device with a real GPU, false to refuse one. Omit if you do not care.

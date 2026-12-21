@@ -5,8 +5,9 @@ macOS devices through an MCP server, test their changes on them and hand them ba
 as Nomad jobs on a few machines, each open to the farm on its own schedule.
 
 Status: the broker and its MCP server work against Nomad, with templates for Android (in a
-container, or as a process on a Windows node with a GPU), Android TV, Linux desktop and Windows
-devices (see [Device types](#device-types)) and a fake device for tests. Nodes
+container, as a process on a Windows node with a GPU, or arm64 on a macOS node), Android TV,
+Linux desktop, Windows and macOS devices (see [Device types](#device-types)) and a fake device
+for tests. Nodes
 open and close on a weekly schedule, and the owner overrides it with the `farm` CLI.
 
 ## How it works
@@ -25,7 +26,9 @@ only the broker talks to Nomad.
   free), else the most preferred one that some node can run at all (closed, full or down: it
   queues there), else the most preferred one. Among equals, templates without a GPU come
   first, so a request that does not ask for a GPU takes a GPU node only when the others are
-  full, closed or down.
+  full, closed or down. A template may serve only requests that name its architecture
+  (`farm_arch_required`), such as arm64 Android, which runs apps built for x86_64 only not at
+  all: a request without `arch` never gets it.
 - **Leases are queued by Nomad.** When no node has room, the dispatched job waits in Nomad's
   queue and the broker reports why: `no_capacity`, `node_closed` (with the time the node opens),
   `node_down` or `no_matching_node`. A lease gives up when its wait time runs out.
@@ -354,6 +357,7 @@ The farm-specific parts are keys in the job's `meta` block:
 | --------------------- | ----------------- | ---------------------------------------------------------------------------------------------- |
 | `farm_device`         | yes               | Device type agents ask for: lowercase letters, digits, `-`. Several templates may offer one type. |
 | `farm_arch`           | no                | Device architecture, such as `x86_64` or `arm64`; agents may ask for it.                       |
+| `farm_arch_required`  | no                | `true`: only requests that name `farm_arch` get this template, never those without `arch`. Default `false`. `farm_status` shows it as `arch_required`. |
 | `farm_gpu`            | no                | `true` when the device gets a real GPU. Default `false`.                                       |
 | `farm_preference`     | no                | Integer; templates matching a request are tried highest first (see [How it works](#how-it-works)). Default 0. |
 | `farm_description`    | no                | One line shown to agents.                                                                      |
@@ -373,8 +377,9 @@ the farm's capacity model: measure them on a real node.
 ## Device types
 
 The templates in `jobs/` ship in the broker image. Each runs a Docker container on a Linux
-x86_64 node, except `android-windows`, a process on a Windows node; the address in a lease's
-endpoints is the node's (or its `farm_address`).
+x86_64 node, except `android-windows`, a process on a Windows node, and `android-macos` and
+`macos`, processes on a macOS node with Apple silicon; the address in a lease's endpoints is the
+node's (or its `farm_address`).
 
 | Device          | Template                  | Image                                                  | Endpoints                       |
 | --------------- | ------------------------- | ------------------------------------------------------ | ------------------------------- |
@@ -383,6 +388,8 @@ endpoints is the node's (or its `farm_address`).
 | `linux-desktop` | `linux-desktop.nomad.hcl` | built from `images/linux-desktop`                      | `ssh`, `vnc`                    |
 | `windows`       | `windows.nomad.hcl`       | built on each node from `images/windows`, never published | `ssh`, `rdp`                 |
 | `android` (GPU) | `android-windows.nomad.hcl` | the Android SDK on a Windows node, never pulled      | `adb`                           |
+| `android` (arm64) | `android-macos.nomad.hcl` | the Android SDK on a macOS node, never pulled        | `adb`                           |
+| `macos`         | `macos.nomad.hcl`         | a reference VM built on each node from Apple's restore image, never published | `ssh` |
 
 `vnc` is always noVNC: open `http://<address>/?autoconnect=true` in a browser; the Android TV
 and Linux desktop screens ask for a user and the lease secret. The image workflow publishes the
@@ -649,6 +656,158 @@ node's page cache. A lease's overlay grows with what it writes, Windows' own bac
 included. The build took 47 minutes: 37 for the install (4 of them downloading the ISO),
 8 for the saved VM.
 
+### Android on Apple silicon (macOS node)
+
+`android-macos.nomad.hcl` offers `android` for `arch: "arm64"` only (`farm_arch_required`): an
+Android 14 phone emulator running the arm64 system image natively under Hypervisor.framework on a
+macOS node with Apple silicon, rendering with the node's GPU (`-gpu host`). An app with native
+code for x86_64 alone does not run there, so a request that names no architecture keeps the x86_64
+emulators, and an agent that wants arm64 asks for it. It works like
+[Android with a GPU](#android-with-a-gpu-windows-node): a plain process (`raw_exec`) from an SDK on
+the node, its own AVD and adb key in the task directory, a cold boot with wiped data, no guest
+network (`restrict=on`), the emulator on 127.0.0.1 with every other adb server kept off it, and
+after boot a relay of the `adb` port on the node's `network_interface`. Agents run
+`adb connect <address>`; `adb exec-out screencap -p` takes a screenshot. The task is a Python
+script (`/usr/bin/python3`, the Command Line Tools' Python 3.9, standard library only), the
+counterpart of the Windows template's PowerShell, and keeps the node from idle sleep while it runs
+(`caffeinate -i`).
+
+The node needs the [macOS node](#macos-nodes) setup, and node meta `farm_android_sdk`, the SDK root
+holding `emulator`, `platform-tools` and the system image the template names (`system_image`):
+`sdkmanager --sdk_root=<root> emulator platform-tools "system-images;android-34;google_apis;arm64-v8a"`.
+
+Variables: `system_image`, `android_version`, `guest_memory`, `guest_cpus`, `screen`,
+`emulator_args`, `memory`, `cpu`, `disk`, `boot_timeout`, `preference`. Nomad does not cap a
+`raw_exec` task's memory on macOS, so `memory` is only what Nomad packs by: measure it on the node.
+
+On macOS the emulator hands the guest's Wi-Fi to `netsimd` (the `WiFiPacketStream` feature),
+whose network ignores `restrict=on`: with it, the guest reached the node's loopback, its LAN and
+other hosts of its VPN. The template turns the feature off (`-feature -WiFiPacketStream`), so
+Wi-Fi falls back to the emulator's own user-mode network, where `restrict=on` holds; every
+connect from the guest then fails with `Network is unreachable`.
+
+Measured on a node with Apple silicon (emulator 37.3, Android 14 `google_apis` arm64-v8a): the emulator
+raises the guest to 4096 MB whatever `guest_memory` asks for less; the guest's renderer is the host
+GPU (`dumpsys SurfaceFlinger`: `Android Emulator OpenGL ES Translator (<the GPU>), OpenGL ES 3.0
+(4.1 Metal)`). Ready 18-28 s after the request. The node's anonymous, wired and compressed memory
+fell by 5.9 GiB when the emulator stopped after `monkey` (the guest's 4 GiB plus about 1.6 GiB of
+GPU memory), so `memory` is 6144. Releasing the lease ended the emulator and its helpers
+(`crashpad_handler`, `netsimd`) within a second.
+
+adb servers daemonize and so leave the task's process tree, which Nomad ends with the task on
+macOS (Windows keeps them in the task's job object). The template's own server for the boot check
+runs in the foreground (`adb nodaemon server`); the one a booted emulator sometimes starts on the
+register port is killed when the task exits. A task that is killed outright leaves it running, so
+have whatever restarts the client end `adb` processes that carry a `NOMAD_ALLOC_ID` in their
+environment.
+
+### macOS
+
+A macOS VM (arm64) from a reference VM the node builds itself, run by
+[Lume](https://github.com/trycua/cua/tree/main/libs/lume) on Apple's Virtualization framework.
+The agent signs in over SSH as `farm`, an administrator with passwordless sudo, with the lease
+secret the `ssh` hint gives; the shell is zsh. `farm` is also signed in on the VM's screen
+(autologin), so GUI apps have a session to run in.
+
+Each lease clones the reference VM: Lume copies its directory, which APFS turns into a clone that
+takes no space until the lease writes, and boots the clone cold. Once SSH answers, the task signs
+in with a key only the node holds, sets the lease secret as `farm`'s password and relays the `ssh`
+port, on the node's `network_interface`, to the VM. When the lease ends, the task stops the VM and
+deletes the clone. A clone grows with what the lease writes, and Lume cannot cap it, so the task
+stops the VM when free space on the volume of the VM storage falls below `min_free_disk` MiB
+(50 GiB by default); the lease ends with reason `exited`. Every lease has the same machine
+identity, MAC address and SSH host key, so clients should not pin them.
+
+One VM per node: the group holds a static port, `vm_slot` (`vm_slot_port`, 19999 by default, outside
+the dynamic range; nothing listens on it), which only one allocation on a node can have, so a
+second lease queues. Apple's license allows two macOS VMs on a Mac besides the host; memory is the
+tighter limit on a laptop.
+
+The guest reaches the Internet through the Virtualization framework's NAT (vmnet's shared network,
+by default 192.168.64/24). That network also reaches the node's own ports, the node's LAN and its
+VPN, which the template cannot prevent: close it with the node's packet filter, as the deployment's
+pf anchor does (internet only; DHCP and DNS from vmnet's gateway).
+
+#### Building the reference VM
+
+`images/macos/build.sh` runs on the node as the user the Nomad client runs as, without sudo, while
+no `macos` lease runs:
+
+```sh
+images/macos/build.sh --lume <lume> --storage <VM directory> --key <private key> [--ipsw latest]
+```
+
+1. `lume create --ipsw latest` downloads the newest macOS this Mac can run as a guest from Apple
+   (about 20 GB, deleted afterwards; `--ipsw <file>` takes one downloaded before) and installs it;
+   `lume setup --unattended tahoe` then patches the disk to skip Setup Assistant and leave a user
+   `lume` with SSH on. Lume's own SSH check at the end of the setup cannot reach the VM (see "macOS
+   nodes", local network): the script goes on when only that check failed. A VM already installed
+   by an earlier run that failed is reused.
+2. As `lume`, over OpenSSH, the script adds `farm` (administrator, passwordless sudo, autologin)
+   with the node's key (`--key`; made when missing), then reboots.
+3. As `farm`, it disables `lume` (its password is public; macOS will not delete it, and Lume's
+   record of it has no password to change): no login, not an administrator, no SSH, hidden. It
+   turns off sleep, the screen saver, automatic updates and Spotlight indexing, sets UTC and
+   installs the Command Line Tools (`git`, `clang`, `python3`; `--no-clt` skips them).
+4. It shuts the VM down and replaces the VM named `--name` (`macos-base`) with it. Running leases
+   keep their clones.
+
+The node names the VM, its storage and the key in its metadata (`farm_lume`, `farm_lume_storage`,
+`farm_macos_base`, `farm_macos_key`); until `farm_macos_base` is set, leases wait as
+`no_matching_node`. Rebuild for a newer macOS, after changing `images/macos/`, or when the VM's
+software is too old.
+
+Variables: `macos_version` (shown to agents), `guest_memory`, `guest_cpus`, `min_free_disk`,
+`memory`, `cpu`, `boot_timeout`, `vm_slot_port`, `preference`.
+
+Measured on a node: a lease is `ready` 12-16 s after the request (the clone boots cold, SSH answers,
+the password is set). The Virtualization framework's process holds the whole guest memory from boot
+(a 6.0 GiB footprint with `guest_memory` 6144), hence `memory` 6656. The reference VM takes 27 GB;
+a clone shares its blocks until the lease writes; release deletes the clone in a few seconds.
+
+`farm` is signed in on the VM's screen, so an SSH session can start GUI apps there (`open -a`), but
+it cannot take screenshots (`screencapture` has no screen recording permission over SSH, which only
+a person at the screen could grant), and AppleScript to other apps waits for a consent dialog that
+nobody answers. Agents check GUI apps by their processes, logs and files.
+
+### macOS nodes
+
+`android-macos` and `macos` run on a Mac with Apple silicon as plain processes, so the node needs:
+
+- the Nomad client in the signed-in user's session, a LaunchAgent: the Virtualization framework and
+  the GPU work for a user, not for a LaunchDaemon. The node stays a laptop: when it sleeps, the
+  client misses its heartbeats and its leases end as `lost`. The tasks keep it from idle sleep
+  while they run, not from sleep with the lid closed on battery.
+- `raw_exec` enabled, and nothing else the node user would not run by hand: a Nomad token that may
+  submit jobs runs any command there.
+- `/usr/bin/python3`: the Command Line Tools (`xcode-select --install`).
+- `network_interface` on the agents' network (with a VPN such as Tailscale, a `utun` whose number
+  changes: find it at each start), `preferred_address_family = "ipv4"`, and `farm_address`. macOS
+  accepts packets for any of its addresses on any interface, so a host on the LAN can route the VPN
+  address to the node: filter the dynamic ports to the VPN's sources with pf.
+- The broker's Nomad token with `alloc-node-exec` (readiness is an exec into a `raw_exec` task).
+- `nomad` allowed in System Settings, Privacy & Security, Local Network: the `macos` task's SSH and
+  relay reach the VM's address, which macOS counts as the local network. Lume itself never gets
+  that permission (its app declares no local network use, so macOS drops its connections without
+  asking): the template and `build.sh` reach the VM with OpenSSH and Python, never `lume ssh`.
+- DHCP on vmnet's network: macOS's `bootpd`, which launchd starts when a request reaches UDP 67.
+  A program that binds UDP 67 itself keeps launchd's socket from binding (an antivirus on a node did,
+  with `SO_REUSEPORT`), and then no VM gets an address and `build.sh` fails at Lume's unattended
+  setup ("VM IP address not available"). A DHCP server that binds next to it with `SO_REUSEPORT`,
+  answers on vmnet's bridges and writes `/var/db/dhcpd_leases` in `bootpd`'s format (Lume reads a
+  VM's address there) works instead.
+- DNS for the VMs: vmnet's proxy on the gateway (mDNSResponder). It may answer on the gateway's
+  IPv6 link-local address only (on a node where another program held port 53 on the loopback, its
+  IPv4 socket was missing), which guests learn from vmnet's router adverts: a packet filter that
+  closes the guests' IPv6 has to let DNS to that address through. Guests resolve through the node's
+  own resolver, filters included.
+- pf on macOS keeps no state unless a rule asks for it: a filter that drops what guests send to the
+  node's addresses also drops the replies to the node's own connections to them (SSH, the relay)
+  unless the node's outgoing packets on vmnet's bridges keep state.
+- A client that dies leaves its executors, with the emulators and VMs below them, running. Have
+  whatever starts the client end those processes (and delete leftover `lease-*` clones) before
+  each start and after it exits.
+
 ### Access
 
 Agents holding the farm's agent token trust each other. The broker has no lease owners:
@@ -668,6 +827,8 @@ them among those who can open the devices.
 | `android-tv`: `vnc`            | user `android`, lease secret |
 | `linux-desktop`: `ssh`, `vnc`  | user `farm`, lease secret    |
 | `windows`: `ssh`, `rdp`        | user `farm`, lease secret    |
+| `android` (arm64): `adb`       | none                         |
+| `macos`: `ssh`                 | user `farm`, lease secret    |
 
 VNC uses VeNCrypt Plain: PAM checks the whole secret, where classic VNC authentication would
 use its first 8 characters. Plain sends the secret unencrypted, as the noVNC page and adb travel
@@ -679,6 +840,7 @@ environment of the desktop session or the emulator. Windows holds it only as the
 
 - Linux nodes: Nomad's Docker driver; the templates need no privileged containers, volumes or extra
   capabilities. Windows nodes, for `android-windows`: see [Android with a GPU](#android-with-a-gpu-windows-node).
+  macOS nodes, for `android-macos` and `macos`: see [macOS nodes](#macos-nodes).
 - `android` (in a container), `android-tv` and `windows`: `/dev/kvm` on the node, which the Docker driver passes
   to the container as a device. In a VM that means nested virtualization.
 - Disk for the images, which the node must keep between leases: Docker image garbage collection
