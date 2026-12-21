@@ -711,7 +711,8 @@ secret the `ssh` hint gives; the shell is zsh. `farm` is also signed in on the V
 
 Each lease clones the reference VM: Lume copies its directory, which APFS turns into a clone that
 takes no space until the lease writes, and boots the clone cold. Once SSH answers, the task signs
-in with a key only the node holds, waits for `farm`'s sign-in on the screen, sets the lease secret
+in with a key only the node holds, waits for `farm`'s sign-in on the screen (the lease is not ready
+without it), sets the lease secret
 as `farm`'s password (and autologin's, so a reboot inside the lease signs `farm` in again) and
 relays the `ssh` port, on the node's `network_interface`, to the VM. Before that, the guest tries a
 port the task listens on at the node, through vmnet's gateway and the node's agent-facing address: when it gets through, the node's packet filter is missing,
@@ -719,8 +720,8 @@ and the task stops the VM and fails the lease. When the lease ends, the task sto
 deletes the clone; a task that dies first leaves it, and the next lease deletes every `lease-*`
 clone before it clones. A lease starts only after the node's previous `macos` task has exited (a
 lock file in the VM storage): Nomad places the next one as soon as the last one is told to stop. A clone grows with what the lease writes, and Lume cannot cap it, so the
-task does not start below `min_free_disk` MiB free on the volume of the VM storage (50 GiB by
-default) and stops the VM when free space falls below it; the lease ends with reason `exited`. Each lease gets SSH host keys of its own,
+task does not start below `min_free_disk` MiB plus 10 GiB free on the volume of the VM storage
+(`min_free_disk` is 50 GiB by default) and stops the VM when free space falls below `min_free_disk`; the lease ends with reason `exited`. Each lease gets SSH host keys of its own,
 made at boot, so clients should not pin them.
 
 One VM per node: the group holds a static port, `vm_slot` (`vm_slot_port`, 19999 by default, outside

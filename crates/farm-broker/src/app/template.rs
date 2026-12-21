@@ -882,6 +882,17 @@ pub(super) mod tests {
                 .unwrap_err()
                 .contains("needs farm_arch")
         );
+        let blank = with(
+            with(job(), "/Meta/farm_arch", json!(" ")),
+            "/Meta/farm_arch_required",
+            json!("true"),
+        );
+        assert!(
+            Template::from_job(&blank)
+                .unwrap_err()
+                .contains("needs farm_arch"),
+            "a blank farm_arch counts as none"
+        );
     }
 
     #[test]

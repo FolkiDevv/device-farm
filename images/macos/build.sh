@@ -140,7 +140,8 @@ if [ ! -f "$key" ]; then
   mkdir -p "$(dirname "$key")"
   ssh-keygen -q -t ed25519 -N '' -C farm-node -f "$key"
 fi
-pubkey=$(cat "$key.pub")
+# The key's type and body only: a comment could break the quoting below.
+pubkey=$(ssh-keygen -y -f "$key" | cut -d' ' -f1,2)
 
 # The preset must fit the macOS being installed: Apple names restore images UniversalMac_<version>_...
 if [ "$ipsw" = latest ]; then

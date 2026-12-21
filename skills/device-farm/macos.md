@@ -1,6 +1,6 @@
 # macos: clean macOS VM
 
-SSH as `farm` (an administrator, passwordless `sudo`) with the lease secret; the shell is zsh, with Internet. The VM has the Command Line Tools (`git`, `clang`, `python3`), no Xcode and no Homebrew. Connect through `scripts/farm-ssh.sh` next to this file: it answers the password prompt from `FARM_SECRET` and skips host keys, the same on every lease. Set the secret for each command, never exported: a shell that keeps it would answer other SSH prompts with it.
+SSH as `farm` (an administrator, passwordless `sudo`) with the lease secret; the shell is zsh, with Internet. The VM has the Command Line Tools (`git`, `clang`, `python3`), no Xcode and no Homebrew. Connect through `scripts/farm-ssh.sh` next to this file: it answers the password prompt from `FARM_SECRET` and skips host keys, new on every lease. Set the secret for each command, never exported: a shell that keeps it would answer other SSH prompts with it.
 
 ```sh
 FARM_SECRET='<lease secret>' <skill dir>/scripts/farm-ssh.sh ssh -p <port> farm@<host> '<command>' < /dev/null

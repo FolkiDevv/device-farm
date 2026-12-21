@@ -219,6 +219,7 @@ job "macos" {
           relay_host = env["NOMAD_IP_ssh"]
           relay_port = int(env["NOMAD_PORT_ssh"])
           min_free = int(env["FARM_MIN_FREE_DISK"]) * 1024 * 1024
+          start_margin = 10 * 1024 * 1024 * 1024
           ssh_options = [
               "-i", key, "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
               "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
@@ -344,8 +345,10 @@ job "macos" {
 
               await loop.run_in_executor(None, remove_leftovers)
               free = shutil.disk_usage(storage).free
-              if free < min_free:
-                  log("only %d MiB free, below min_free_disk (%d MiB): no VM" % (free // 1048576, min_free // 1048576))
+              # A margin over the floor the running VM is held to, so a lease does
+              # not end as soon as it writes.
+              if free < min_free + start_margin:
+                  log("only %d MiB free, below min_free_disk (%d MiB) + %d MiB: no VM" % (free // 1048576, min_free // 1048576, start_margin // 1048576))
                   return 1
               try:
                   code, out = await loop.run_in_executor(
@@ -413,13 +416,14 @@ job "macos" {
                   # also tries a port the task listens on at the node, on vmnet's
                   # gateway and on the address agents use: the node's packet filter
                   # must keep guests off the node (see README).
-                  probe = socket.socket()
-                  probe.bind(("0.0.0.0", 0))
+                  probe = socket.socket(socket.AF_INET6)
+                  probe.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+                  probe.bind(("::", 0))
                   probe.listen(1)
                   set_password = (
                       "read -r pw; read -r kc; "
                       "i=0; while [ \"$(stat -f %Su /dev/console)\" != farm ] && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done; "
-                      'echo "console=$(stat -f %Su /dev/console)"; '
+                      'c=$(stat -f %Su /dev/console); echo "console=$c"; [ "$c" = farm ] || exit 5; '
                       "gw=$(route -n get default 2>/dev/null | awk '/gateway:/ {print $2}'); "
                       'if [ -z "$gw" ]; then echo "node=unknown: no default route"; exit 3; fi; '
                       'probe=$( (nc -z -G 2 "$gw" PROBE_PORT >/dev/null 2>&1 && echo open) & '
@@ -457,8 +461,6 @@ job "macos" {
                               return 1
                           if code == 0 and "node=closed" in lines_out:
                               probe.close()
-                              if "console=farm" not in lines_out:
-                                  log("farm is not signed in on the screen (%s): GUI apps have no session" % out)
                               break
                           # Each new reason once: a key or sudo problem shows in the task log.
                           if out != last_error:
