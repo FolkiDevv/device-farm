@@ -21,6 +21,9 @@
 # Then it shuts the VM down and replaces the VM named --name with it; leases started before keep
 # their clones. The template sets each lease's password and memory and vCPUs.
 set -eu
+# macOS tools only: GNU ones earlier in PATH differ (mktemp templates, base64 line wrapping).
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
 
 lume=
 storage=

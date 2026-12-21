@@ -402,108 +402,118 @@ job "macos" {
                       pass
                   return 1
 
-              # Wait for SSH, then set the lease secret as the password of `farm`.
-              # SSH answers before the login window signs `farm` in with the
-              # reference VM's password (/etc/kcpassword), so the change waits
-              # for that sign-in, up to 30s; /etc/kcpassword then gets the
-              # secret too, so `farm` signs in again after a reboot. The guest
-              # also tries a port the task listens on at the node: the node's
-              # packet filter must keep guests off the node (see README).
-              probe = socket.socket()
-              probe.bind(("0.0.0.0", 0))
-              probe.listen(1)
-              set_password = (
-                  "read -r pw; read -r kc; "
-                  "i=0; while [ \"$(stat -f %Su /dev/console)\" != farm ] && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done; "
-                  'echo "console=$(stat -f %Su /dev/console)"; '
-                  "gw=$(route -n get default 2>/dev/null | awk '/gateway:/ {print $2}'); "
-                  'if [ -z "$gw" ]; then echo node=unknown; elif nc -z -G 2 "$gw" PROBE_PORT 2>/dev/null; then echo node=open; else echo node=closed; fi; '
-                  'sudo -n /usr/bin/dscl . -passwd /Users/farm "$pw" && '
-                  'echo "$kc" | /usr/bin/base64 -D | sudo -n /usr/bin/tee /etc/kcpassword >/dev/null && '
-                  # Host keys of its own: an earlier lease could have copied the reference VM's.
-                  "sudo -n /bin/sh -c 'rm -f /etc/ssh/ssh_host_*; ssh-keygen -A >/dev/null'"
-              ).replace("PROBE_PORT", str(probe.getsockname()[1]))
-              lines = "%s\n%s\n" % (secret, kcpassword(secret))
-              guest = None
-              last_error = None
-              while True:
+              # Every way out of here, an exception included, stops the VM
+              # before main() deletes the clone.
+              async def boot_and_relay():
+                  # Wait for SSH, then set the lease secret as the password of `farm`.
+                  # SSH answers before the login window signs `farm` in with the
+                  # reference VM's password (/etc/kcpassword), so the change waits
+                  # for that sign-in, up to 30s; /etc/kcpassword then gets the
+                  # secret too, so `farm` signs in again after a reboot. The guest
+                  # also tries a port the task listens on at the node: the node's
+                  # packet filter must keep guests off the node (see README).
+                  probe = socket.socket()
+                  probe.bind(("0.0.0.0", 0))
+                  probe.listen(1)
+                  set_password = (
+                      "read -r pw; read -r kc; "
+                      "i=0; while [ \"$(stat -f %Su /dev/console)\" != farm ] && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done; "
+                      'echo "console=$(stat -f %Su /dev/console)"; '
+                      "gw=$(route -n get default 2>/dev/null | awk '/gateway:/ {print $2}'); "
+                      'if [ -z "$gw" ]; then echo "node=unknown: no default route"; exit 3; fi; '
+                      'if nc -z -G 2 "$gw" PROBE_PORT 2>/dev/null; then echo node=open; exit 4; fi; '
+                      "echo node=closed; "
+                      'sudo -n /usr/bin/dscl . -passwd /Users/farm "$pw" && '
+                      'echo "$kc" | /usr/bin/base64 -D | sudo -n /usr/bin/tee /etc/kcpassword >/dev/null && '
+                      # Host keys of its own: an earlier lease could have copied the reference VM's.
+                      "sudo -n /bin/sh -c 'rm -f /etc/ssh/ssh_host_*; ssh-keygen -A >/dev/null'"
+                  ).replace("PROBE_PORT", str(probe.getsockname()[1]))
+                  lines = "%s\n%s\n" % (secret, kcpassword(secret))
+                  guest = None
+                  last_error = None
+                  while True:
+                      if stopping.is_set():
+                          stop_vm()
+                          return 0
+                      if vm.poll() is not None:
+                          return failed("the VM exited with code %d" % vm.returncode)
+                      guest = guest or await loop.run_in_executor(None, address)
+                      if guest:
+                          code, out = await loop.run_in_executor(
+                              None,
+                              lambda: run(
+                                  ["/usr/bin/ssh"] + ssh_options + ["farm@" + guest, set_password],
+                                  stdin=lines.encode(),
+                                  timeout=45,
+                              ),
+                          )
+                          lines_out = out.splitlines()
+                          if "node=open" in lines_out:
+                              stop_vm()
+                              log("the VM reaches the node's own ports: the node's packet filter must keep guests off the node")
+                              return 1
+                          if code == 0 and "node=closed" in lines_out:
+                              probe.close()
+                              if "console=farm" not in lines_out:
+                                  log("farm is not signed in on the screen (%s): GUI apps have no session" % out)
+                              break
+                          # Each new reason once: a key or sudo problem shows in the task log.
+                          if out != last_error:
+                              log("setting the password at %s failed: %s" % (guest, out or "exit %d" % code))
+                              last_error = out
+                          # The address may be stale (a lease of an earlier VM): look it up again.
+                          guest = None
+                      await asyncio.sleep(2)
+                  log("booted at %s; the lease secret is farm's password" % guest)
+
+                  pairs = []
+
+                  async def relay(reader, writer):
+                      if len(pairs) >= 16:
+                          writer.close()
+                          return
+                      pairs.append(writer)
+                      nonlocal guest
+                      try:
+                          up_reader, up_writer = await asyncio.wait_for(asyncio.open_connection(guest, 22), 5)
+                      except (OSError, asyncio.TimeoutError):
+                          # A reboot inside the lease may have brought a new address.
+                          guest = await loop.run_in_executor(None, address) or guest
+                          try:
+                              up_reader, up_writer = await asyncio.wait_for(asyncio.open_connection(guest, 22), 5)
+                          except (OSError, asyncio.TimeoutError) as error:
+                              log("relaying a connection failed: %s" % error)
+                              writer.close()
+                              pairs.remove(writer)
+                              return
+                      try:
+                          await asyncio.gather(pipe(reader, up_writer), pipe(up_reader, writer))
+                      finally:
+                          pairs.remove(writer)
+
+                  server = await asyncio.start_server(relay, relay_host, relay_port)
+                  with open(ready_file, "w") as file:
+                      file.write("1")
+                  log("ready: ssh on %s:%d" % (relay_host, relay_port))
+                  while not stopping.is_set() and vm.poll() is None:
+                      if shutil.disk_usage(storage).free < min_free:
+                          server.close()
+                          stop_vm()
+                          return failed("free disk fell below %d MiB: stopping the VM" % (min_free // 1048576))
+                      try:
+                          await asyncio.wait_for(stopping.wait(), 5)
+                      except asyncio.TimeoutError:
+                          pass
+                  server.close()
                   if stopping.is_set():
                       stop_vm()
                       return 0
-                  if vm.poll() is not None:
-                      return failed("the VM exited with code %d" % vm.returncode)
-                  guest = guest or await loop.run_in_executor(None, address)
-                  if guest:
-                      code, out = await loop.run_in_executor(
-                          None,
-                          lambda: run(
-                              ["/usr/bin/ssh"] + ssh_options + ["farm@" + guest, set_password],
-                              stdin=lines.encode(),
-                              timeout=45,
-                          ),
-                      )
-                      lines_out = out.splitlines()
-                      if code == 0 and "node=open" in lines_out:
-                          stop_vm()
-                          log("the VM reaches the node's own ports: the node's packet filter must keep guests off the node")
-                          return 1
-                      if code == 0 and "node=closed" in lines_out:
-                          probe.close()
-                          if "console=farm" not in lines_out:
-                              log("farm is not signed in on the screen (%s): GUI apps have no session" % out)
-                          break
-                      # The address may be stale (a lease of an earlier VM): look it up again.
-                      guest = None
-                      # Each new reason once: a key or sudo problem shows in the task log.
-                      if out != last_error:
-                          log("setting the password at %s failed: %s" % (guest, out or "exit %d" % code))
-                          last_error = out
-                  await asyncio.sleep(2)
-              log("booted at %s; the lease secret is farm's password" % guest)
+                  return failed("the VM exited with code %d" % vm.returncode)
 
-              pairs = []
-
-              async def relay(reader, writer):
-                  if len(pairs) >= 16:
-                      writer.close()
-                      return
-                  pairs.append(writer)
-                  nonlocal guest
-                  try:
-                      up_reader, up_writer = await asyncio.open_connection(guest, 22)
-                  except OSError:
-                      # A reboot inside the lease may have brought a new address.
-                      guest = await loop.run_in_executor(None, address) or guest
-                      try:
-                          up_reader, up_writer = await asyncio.open_connection(guest, 22)
-                      except OSError as error:
-                          log("relaying a connection failed: %s" % error)
-                          writer.close()
-                          pairs.remove(writer)
-                          return
-                  try:
-                      await asyncio.gather(pipe(reader, up_writer), pipe(up_reader, writer))
-                  finally:
-                      pairs.remove(writer)
-
-              server = await asyncio.start_server(relay, relay_host, relay_port)
-              with open(ready_file, "w") as file:
-                  file.write("1")
-              log("ready: ssh on %s:%d" % (relay_host, relay_port))
-              while not stopping.is_set() and vm.poll() is None:
-                  if shutil.disk_usage(storage).free < min_free:
-                      server.close()
-                      stop_vm()
-                      return failed("free disk fell below %d MiB: stopping the VM" % (min_free // 1048576))
-                  try:
-                      await asyncio.wait_for(stopping.wait(), 5)
-                  except asyncio.TimeoutError:
-                      pass
-              server.close()
-              if stopping.is_set():
+              try:
+                  return await boot_and_relay()
+              finally:
                   stop_vm()
-                  return 0
-              return failed("the VM exited with code %d" % vm.returncode)
 
 
           sys.exit(asyncio.run(main()))
