@@ -194,11 +194,13 @@ job "macos" {
           # macos.nomad.hcl. Python 3.9 (the Command Line Tools'), standard library
           # only.
           import asyncio
+          import base64
           import fcntl
           import json
           import os
           import shutil
           import signal
+          import socket
           import subprocess
           import sys
 
@@ -230,6 +232,14 @@ job "macos" {
 
           def log(message):
               print(message, flush=True)
+
+
+          def kcpassword(password):
+              """/etc/kcpassword for autologin: the password XORed with Apple's fixed key."""
+              key = [0x7D, 0x89, 0x52, 0x23, 0xD2, 0xBC, 0xDD, 0xEA, 0xA3, 0xB9, 0x1F]
+              data = password.encode() + b"\0"
+              data += b"\0" * (-len(data) % 12)
+              return base64.b64encode(bytes(b ^ key[i % len(key)] for i, b in enumerate(data))).decode()
 
 
           def run(args, stdin=None, timeout=120, stderr=subprocess.STDOUT):
@@ -390,11 +400,23 @@ job "macos" {
               # Wait for SSH, then set the lease secret as the password of `farm`.
               # SSH answers before the login window signs `farm` in with the
               # reference VM's password (/etc/kcpassword), so the change waits
-              # for that sign-in, up to 30s, and prints who is signed in.
+              # for that sign-in, up to 30s; /etc/kcpassword then gets the
+              # secret too, so `farm` signs in again after a reboot. The guest
+              # also tries a port the task listens on at the node: the node's
+              # packet filter must keep guests off the node (see README).
+              probe = socket.socket()
+              probe.bind(("0.0.0.0", 0))
+              probe.listen(1)
               set_password = (
+                  "read -r pw; read -r kc; "
                   "i=0; while [ \"$(stat -f %Su /dev/console)\" != farm ] && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done; "
-                  'stat -f %Su /dev/console; sudo -n /usr/bin/dscl . -passwd /Users/farm "$(cat)"'
-              )
+                  'echo "console=$(stat -f %Su /dev/console)"; '
+                  "gw=$(route -n get default 2>/dev/null | awk '/gateway:/ {print $2}'); "
+                  'if [ -n "$gw" ] && nc -z -G 2 "$gw" PROBE_PORT 2>/dev/null; then echo node=open; else echo node=closed; fi; '
+                  'sudo -n /usr/bin/dscl . -passwd /Users/farm "$pw" && '
+                  'echo "$kc" | /usr/bin/base64 -D | sudo -n /usr/bin/tee /etc/kcpassword >/dev/null'
+              ).replace("PROBE_PORT", str(probe.getsockname()[1]))
+              lines = "%s\n%s\n" % (secret, kcpassword(secret))
               guest = None
               last_error = None
               while True:
@@ -409,14 +431,18 @@ job "macos" {
                           None,
                           lambda: run(
                               ["/usr/bin/ssh"] + ssh_options + ["farm@" + guest, set_password],
-                              stdin=secret.encode(),
+                              stdin=lines.encode(),
                               timeout=45,
                           ),
                       )
                       if code == 0:
-                          console = out.splitlines()[-1] if out else ""
-                          if console != "farm":
-                              log("farm is not signed in on the screen (%s): GUI apps have no session" % console)
+                          probe.close()
+                          if "node=open" in out.splitlines():
+                              stop_vm()
+                              log("the VM reaches the node's own ports: the node's packet filter must keep guests off the node")
+                              return 1
+                          if "console=farm" not in out.splitlines():
+                              log("farm is not signed in on the screen (%s): GUI apps have no session" % out)
                           break
                       # Each new reason once: a key or sudo problem shows in the task log.
                       if out != last_error:

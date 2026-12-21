@@ -711,8 +711,11 @@ secret the `ssh` hint gives; the shell is zsh. `farm` is also signed in on the V
 
 Each lease clones the reference VM: Lume copies its directory, which APFS turns into a clone that
 takes no space until the lease writes, and boots the clone cold. Once SSH answers, the task signs
-in with a key only the node holds, sets the lease secret as `farm`'s password and relays the `ssh`
-port, on the node's `network_interface`, to the VM. When the lease ends, the task stops the VM and
+in with a key only the node holds, waits for `farm`'s sign-in on the screen, sets the lease secret
+as `farm`'s password (and autologin's, so a reboot inside the lease signs `farm` in again) and
+relays the `ssh` port, on the node's `network_interface`, to the VM. Before that, the guest tries a
+port the task listens on at the node: when it gets through, the node's packet filter is missing,
+and the task stops the VM and fails the lease. When the lease ends, the task stops the VM and
 deletes the clone; a task that dies first leaves it, and the next lease deletes every `lease-*`
 clone before it clones. A lease starts only after the node's previous `macos` task has exited (a
 lock file in the VM storage): Nomad places the next one as soon as the last one is told to stop. A clone grows with what the lease writes, and Lume cannot cap it, so the
@@ -829,7 +832,7 @@ nobody answers. Agents check GUI apps by their processes, logs and files.
   pass in quick proto { tcp, udp } from $guests to $vmnet_gw port 53
   pass in quick on $vmnet_ifs inet6 proto { tcp, udp } from fe80::/10 to fe80::/10 port 53
   # Nothing else to the node, its LAN or the VPN; no other IPv6.
-  block drop in quick from $guests to { $private, $vpn }
+  block drop in quick from $guests to { $guests, $private, $vpn }
   block drop in quick on $vmnet_ifs inet6 proto { tcp, udp }
   ```
 

@@ -10,5 +10,6 @@ FARM_SECRET='<lease secret>' <skill dir>/scripts/farm-ssh.sh scp -P <port> app.z
 - Install: `sudo installer -pkg app.pkg -target /`; for a `.dmg`, `hdiutil attach -nobrowse app.dmg`, copy the `.app` to `/Applications`, `hdiutil detach`.
 - Files copied over SSH carry no quarantine, so Gatekeeper does not stop them; `spctl -a -vv App.app` and `codesign -dv App.app` show what a downloaded copy would face.
 - `farm` is signed in on the VM's screen: `open -a /Applications/App.app` starts an app there. There are no screenshots (`screencapture` fails over SSH), and `osascript` that talks to an app hangs on a consent dialog: check GUI apps by processes, logs and files (`pgrep -fl App`, `log show --last 5m --predicate 'process == "App"'`).
+- `sudo reboot` (or an installer that restarts) keeps the lease: the VM comes back in about a minute with the same address and password, `farm` signed in again (a keychain dialog may wait on the screen). `shutdown -h` ends the lease and deletes the VM.
 - DNS goes through the node's resolver, which may block some domains (they resolve to `0.0.0.0`).
 - The macOS version is the one in `farm_status`; a lease cannot pick another.
