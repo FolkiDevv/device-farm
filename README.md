@@ -713,9 +713,10 @@ Each lease clones the reference VM: Lume copies its directory, which APFS turns 
 takes no space until the lease writes, and boots the clone cold. Once SSH answers, the task signs
 in with a key only the node holds, sets the lease secret as `farm`'s password and relays the `ssh`
 port, on the node's `network_interface`, to the VM. When the lease ends, the task stops the VM and
-deletes the clone. A clone grows with what the lease writes, and Lume cannot cap it, so the task
-stops the VM when free space on the volume of the VM storage falls below `min_free_disk` MiB
-(50 GiB by default); the lease ends with reason `exited`. Every lease has the same machine
+deletes the clone; a task that dies first leaves it, and the next lease deletes every `lease-*`
+clone before it clones. A clone grows with what the lease writes, and Lume cannot cap it, so the
+task does not start below `min_free_disk` MiB free on the volume of the VM storage (50 GiB by
+default) and stops the VM when free space falls below it; the lease ends with reason `exited`. Every lease has the same machine
 identity, MAC address and SSH host key, so clients should not pin them.
 
 One VM per node: the group holds a static port, `vm_slot` (`vm_slot_port`, 19999 by default, outside
@@ -734,13 +735,15 @@ pf anchor does (internet only; DHCP and DNS from vmnet's gateway).
 no `macos` lease runs:
 
 ```sh
-images/macos/build.sh --lume <lume> --storage <VM directory> --key <private key> [--ipsw latest]
+images/macos/build.sh --lume <lume> --storage <VM directory> --key <private key> \
+  [--ipsw latest] [--preset tahoe]
 ```
 
 1. `lume create --ipsw latest` downloads the newest macOS this Mac can run as a guest from Apple
    (about 20 GB, deleted afterwards; `--ipsw <file>` takes one downloaded before) and installs it;
-   `lume setup --unattended tahoe` then patches the disk to skip Setup Assistant and leave a user
-   `lume` with SSH on. Lume's own SSH check at the end of the setup cannot reach the VM (see "macOS
+   `lume setup --unattended <preset>` then patches the disk to skip Setup Assistant and leave a
+   user `lume` with SSH on. The preset names a macOS release (`tahoe`, 26, by default; `sequoia`,
+   15): the script stops before installing when the IPSW holds another major version. Lume's own SSH check at the end of the setup cannot reach the VM (see "macOS
    nodes", local network): the script goes on when only that check failed. A VM already installed
    by an earlier run that failed is reused.
 2. As `lume`, over OpenSSH, the script adds `farm` (administrator, passwordless sudo, autologin)
@@ -804,6 +807,8 @@ nobody answers. Agents check GUI apps by their processes, logs and files.
 - pf on macOS keeps no state unless a rule asks for it: a filter that drops what guests send to the
   node's addresses also drops the replies to the node's own connections to them (SSH, the relay)
   unless the node's outgoing packets on vmnet's bridges keep state.
+- `max_kill_timeout` of at least 2m in the client: `macos` takes up to `kill_timeout` 2m to stop
+  its VM and delete the clone, and the client caps every task's timeout at 30s by default.
 - A client that dies leaves its executors, with the emulators and VMs below them, running. Have
   whatever starts the client end those processes (and delete leftover `lease-*` clones) before
   each start and after it exits.

@@ -2,12 +2,14 @@
 # Builds the reference VM of the `macos` template with Lume, on the macOS node that runs it.
 #
 #   images/macos/build.sh --lume <lume binary> --storage <VM directory> --key <private key> \
-#     [--name macos-base] [--ipsw latest|<file.ipsw>] [--disk 60] [--no-clt]
+#     [--name macos-base] [--ipsw latest|<file.ipsw>] [--preset tahoe] [--disk 60] [--no-clt]
 #
 # Run it as the node's user (the one the Nomad client runs as), not with sudo, while no `macos`
 # lease runs. It installs macOS from Apple's restore image (`latest` is the newest version this
 # Mac can run as a guest; Lume downloads it, about 20 GB, and deletes it afterwards; or a file
-# downloaded before), lets Lume's unattended setup create the user `lume` with SSH on, then:
+# downloaded before), lets Lume's unattended setup create the user `lume` with SSH on (--preset
+# names Lume's preset for that macOS: `tahoe` is macOS 26; the script stops before installing
+# when the restore image's major version is not the preset's), then:
 #
 # - adds the user `farm`: an administrator with passwordless sudo, signed in at boot (autologin),
 #   who accepts the node's key (--key; made here when missing, its public half goes into the VM);
@@ -25,6 +27,7 @@ storage=
 key=
 name=macos-base
 ipsw=latest
+preset=tahoe
 disk=60
 clt=yes
 while [ $# -gt 0 ]; do
@@ -34,14 +37,21 @@ while [ $# -gt 0 ]; do
     --key) key=$2; shift 2 ;;
     --name) name=$2; shift 2 ;;
     --ipsw) ipsw=$2; shift 2 ;;
+    --preset) preset=$2; shift 2 ;;
     --disk) disk=$2; shift 2 ;;
     --no-clt) clt=no; shift ;;
     *) echo "unknown argument $1" >&2; exit 2 ;;
   esac
 done
 [ -n "$lume" ] && [ -n "$storage" ] && [ -n "$key" ] ||
-  { echo "usage: build.sh --lume <lume> --storage <dir> --key <private key> [--name N] [--ipsw latest|FILE] [--disk GB] [--no-clt]" >&2; exit 2; }
+  { echo "usage: build.sh --lume <lume> --storage <dir> --key <private key> [--name N] [--ipsw latest|FILE] [--preset P] [--disk GB] [--no-clt]" >&2; exit 2; }
 [ "$(uname -s)/$(uname -m)" = Darwin/arm64 ] || { echo "needs macOS on Apple silicon" >&2; exit 1; }
+# Lume's unattended presets and the macOS major version each is written for.
+case $preset in
+  sequoia) preset_major=15 ;;
+  tahoe) preset_major=26 ;;
+  *) echo "unknown preset $preset (sequoia, tahoe)" >&2; exit 2 ;;
+esac
 
 build="$name-build"
 mkdir -p "$storage"
@@ -73,7 +83,10 @@ vm_address() {
 import json, sys
 text = sys.stdin.read()
 starts = [i for i in (text.find("["), text.find("{")) if i >= 0]
-info = json.loads(text[min(starts):]) if starts else {}
+try:
+    info = json.loads(text[min(starts):]) if starts else {}
+except ValueError:
+    info = {}
 if isinstance(info, list):
     info = info[0] if info else {}
 print(info.get("ipAddress") or "")
@@ -123,6 +136,20 @@ if [ ! -f "$key" ]; then
 fi
 pubkey=$(cat "$key.pub")
 
+# The preset must fit the macOS being installed: Apple names restore images UniversalMac_<version>_...
+if [ "$ipsw" = latest ]; then
+  source_name=$("$lume" ipsw 2>/dev/null | grep -o 'UniversalMac_[0-9][^/]*\.ipsw' | tail -1)
+else
+  source_name=$(basename "$ipsw")
+fi
+major=$(printf '%s' "$source_name" | sed -n 's/^UniversalMac_\([0-9]*\)\..*/\1/p')
+if [ -z "$major" ]; then
+  log "cannot tell the macOS version of $ipsw; assuming the preset $preset fits"
+elif [ "$major" != "$preset_major" ]; then
+  echo "$source_name is macOS $major, the preset $preset is for $preset_major: pass --preset" >&2
+  exit 1
+fi
+
 # A half-built VM with macOS installed is reused: only the unattended setup runs again. Installing
 # and setting up are separate steps because `create --unattended` deletes the VM when setup fails.
 if [ -f "$storage/$build/config.json" ] && [ -f "$storage/$build/.installed" ]; then
@@ -144,7 +171,7 @@ else
   # Lume patches the disk offline, then boots the VM and checks SSH itself, which fails for the
   # reason above; the patch is what counts, and the first boot below checks SSH with OpenSSH.
   setup_log="$storage/$build.setup.log"
-  if ! "$lume" setup "$build" --unattended tahoe --storage "$storage" >"$setup_log" 2>&1; then
+  if ! "$lume" setup "$build" --unattended "$preset" --storage "$storage" >"$setup_log" 2>&1; then
     if grep -q "Offline macOS unattended setup completed" "$setup_log" &&
       grep -q "Health check 'ssh' failed" "$setup_log"; then
       log "Lume could not reach the VM's SSH itself; checking it with OpenSSH"
@@ -256,10 +283,16 @@ wait_off
 
 if "$lume" get "$name" --storage "$storage" >/dev/null 2>&1; then
   log "replacing the earlier $name"
+fi
+# The new VM goes in under a temporary name first, so a failed clone leaves the old one in place.
+rm -f "$storage/$build/.installed" "$storage/$build/.set-up"
+"$lume" delete "$name-new" --storage "$storage" --force >/dev/null 2>&1 || true
+"$lume" clone "$build" "$name-new" --source-storage "$storage" --dest-storage "$storage"
+if "$lume" get "$name" --storage "$storage" >/dev/null 2>&1; then
   "$lume" delete "$name" --storage "$storage" --force
 fi
-rm -f "$storage/$build/.installed" "$storage/$build/.set-up"
-"$lume" clone "$build" "$name" --source-storage "$storage" --dest-storage "$storage"
+"$lume" clone "$name-new" "$name" --source-storage "$storage" --dest-storage "$storage"
+"$lume" delete "$name-new" --storage "$storage" --force
 "$lume" delete "$build" --storage "$storage" --force
 rm -f "$storage/$build.log"
 log "done: $name in $storage"

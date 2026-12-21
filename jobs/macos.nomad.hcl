@@ -6,7 +6,9 @@
 # takes only the blocks the lease writes), boots the clone, sets the password
 # of `farm` to the lease secret and relays the `ssh` port, on the node's
 # `network_interface`, to the VM's SSH. When the task stops, the clone is
-# stopped and deleted. images/macos/build.sh builds the reference VM.
+# stopped and deleted. images/macos/build.sh builds the reference VM. A task
+# that dies before deleting its clone leaves it behind; the next lease on the
+# node, the only VM there, deletes every `lease-*` clone before it clones.
 #
 # The node needs:
 #
@@ -16,7 +18,9 @@
 # - node meta `farm_lume` (the lume binary), `farm_lume_storage` (the
 #   directory with the reference VM, where the clones go), `farm_macos_base`
 #   (the reference VM's name) and `farm_macos_key` (the private key whose
-#   public half the reference VM's `farm` accepts; only the node has it).
+#   public half the reference VM's `farm` accepts; only the node has it);
+# - `max_kill_timeout` of at least this task's `kill_timeout` in the client's
+#   config (Nomad's default, 30s, would cut the clone's deletion short).
 #
 # One VM per node: the `vm_slot` port is static, so a node holds one lease of
 # this template at a time and further leases queue (Apple's license allows
@@ -244,11 +248,23 @@ job "macos" {
               return info.get("ipAddress") or None
 
 
-          def remove_clone():
-              lume_run("stop", name, timeout=60)
-              code, out = lume_run("delete", name, "--force", timeout=120)
-              if code != 0 and "not found" not in out.lower():
-                  log("deleting the clone failed: %s" % out)
+          def remove_clone(clone=name):
+              lume_run("stop", clone, timeout=20)
+              code, out = lume_run("delete", clone, "--force", timeout=60)
+              path = os.path.join(storage, clone)
+              if code != 0 and os.path.isdir(path):
+                  # Lume deletes only a whole VM; a clone cut short is a plain directory.
+                  log("lume could not delete the clone %s (%s); removing its directory" % (clone, out.strip()))
+                  shutil.rmtree(path, ignore_errors=True)
+
+
+          def remove_leftovers():
+              """Every lease's clone: this task is the node's only VM (vm_slot)."""
+              for entry in sorted(os.listdir(storage)):
+                  if entry.startswith("lease-") and os.path.isdir(os.path.join(storage, entry)):
+                      if entry != name:
+                          log("deleting the leftover clone %s" % entry)
+                      remove_clone(entry)
 
 
           async def pipe(reader, writer):
@@ -273,15 +289,20 @@ job "macos" {
               # No idle sleep while the VM runs.
               subprocess.Popen(["/usr/bin/caffeinate", "-i", "-w", str(os.getpid())])
 
-              # A clone left by an earlier run of this allocation goes first.
-              await loop.run_in_executor(None, remove_clone)
-              code, out = await loop.run_in_executor(
-                  None, lambda: run([lume, "clone", base, name, "--source-storage", storage, "--dest-storage", storage], timeout=600)
-              )
-              if code != 0:
-                  log("cloning %s failed: %s" % (base, out))
+              await loop.run_in_executor(None, remove_leftovers)
+              free = shutil.disk_usage(storage).free
+              if free < min_free:
+                  log("only %d MiB free, below min_free_disk (%d MiB): no VM" % (free // 1048576, min_free // 1048576))
                   return 1
               try:
+                  code, out = await loop.run_in_executor(
+                      None, lambda: run([lume, "clone", base, name, "--source-storage", storage, "--dest-storage", storage], timeout=600)
+                  )
+                  if code != 0:
+                      log("cloning %s failed: %s" % (base, out))
+                      return 1
+                  if stopping.is_set():
+                      return 0
                   return await serve(loop, stopping)
               finally:
                   await loop.run_in_executor(None, remove_clone)
@@ -298,6 +319,8 @@ job "macos" {
               if code != 0:
                   log("sizing the clone failed: %s" % out)
                   return 1
+              if stopping.is_set():
+                  return 0
               with open(vm_log, "wb") as out_file:
                   vm = subprocess.Popen(
                       [lume, "run", name, "--storage", storage, "--display", "none",
@@ -311,7 +334,7 @@ job "macos" {
                   if vm.poll() is None:
                       vm.terminate()
                       try:
-                          vm.wait(timeout=15)
+                          vm.wait(timeout=10)
                       except subprocess.TimeoutExpired:
                           vm.kill()
                           vm.wait()
@@ -328,6 +351,7 @@ job "macos" {
 
               # Wait for SSH, then set the lease secret as the password of `farm`.
               guest = None
+              last_error = None
               while True:
                   if stopping.is_set():
                       stop_vm()
@@ -336,16 +360,20 @@ job "macos" {
                       return failed("the VM exited with code %d" % vm.returncode)
                   guest = guest or await loop.run_in_executor(None, address)
                   if guest:
-                      code, _ = await loop.run_in_executor(
+                      code, out = await loop.run_in_executor(
                           None,
                           lambda: run(
                               ["/usr/bin/ssh"] + ssh_options + ["farm@" + guest, 'sudo -n /usr/bin/dscl . -passwd /Users/farm "$(cat)"'],
                               stdin=secret.encode(),
-                              timeout=30,
+                              timeout=15,
                           ),
                       )
                       if code == 0:
                           break
+                      # Each new reason once: a key or sudo problem shows in the task log.
+                      if out != last_error:
+                          log("setting the password at %s failed: %s" % (guest, out or "exit %d" % code))
+                          last_error = out
                   await asyncio.sleep(2)
               log("booted at %s; the lease secret is farm's password" % guest)
 
@@ -397,8 +425,9 @@ job "macos" {
         memory = var.memory
       }
 
-      # Stopping the VM and deleting the clone take a few seconds.
-      kill_timeout = "45s"
+      # Stopping the VM and deleting the clone take seconds, a clone still being
+      # made or a VM still booting longer. Needs the client's max_kill_timeout.
+      kill_timeout = "2m"
     }
   }
 }

@@ -246,7 +246,7 @@ job "android-macos" {
                       [adb, "-P", str(server_port)] + list(args),
                       stdout=subprocess.PIPE,
                       stderr=subprocess.DEVNULL,
-                      timeout=30,
+                      timeout=10,
                   )
               except subprocess.TimeoutExpired:
                   return ""
@@ -456,7 +456,7 @@ job "android-macos" {
         memory = var.memory
       }
 
-      kill_timeout = "10s"
+      kill_timeout = "30s"
     }
   }
 }
