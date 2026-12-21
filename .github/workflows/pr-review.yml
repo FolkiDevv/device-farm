@@ -29,7 +29,7 @@ jobs:
       statuses: write
     steps:
       - name: Verify regressions and approve the tested head
-        uses: FolkiDevv/tstack/review@b63c788c324d08e9586461170ef784e868ef1d6f
+        uses: FolkiDevv/tstack/review@f883be3e4bf115cfe9ee5a2b657131e05bf2eccd
         env:
           GITHUB_TOKEN: ${{ github.token }}
           ANTHROPIC_KEY: ${{ secrets.ANTHROPIC_KEY }}
