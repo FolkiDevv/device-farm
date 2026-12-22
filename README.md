@@ -271,6 +271,31 @@ done
 
 Agents get the `farm` MCP server separately, from their client's MCP settings.
 
+## Dashboard
+
+Open `/dashboard` on the central broker over HTTPS and enter the owner token.
+The page keeps the token in memory until disconnect or reload. It polls
+`/api/status`, `/api/metrics`, `/api/leases` and `/healthz` every five seconds.
+If a reverse proxy restricts paths, allow those routes on the owner-facing origin.
+Open [the standalone mockup](crates/farm-broker/src/app/dashboard.example.html)
+as a local file for a simulated farm without credentials.
+
+The broker queries Nomad's `/v1/client/stats` through the existing server connection
+with `node:read`. Samples are collected on demand outside the scheduling loop.
+CPU is the average across logical processors. RAM in use is host total minus available,
+while RAM for new jobs accounts for Nomad reservations and allocations. Disk usage is
+for the filesystem holding the allocation directory. GPU and VRAM appear only when
+Nomad already reports the corresponding device statistics. Missing readings show
+as dashes. The lease chart counts active leases per node, with a separate group for
+unassigned requests. Select a node to open its lease details.
+
+Use **Open**, **Pause** or **Resume** on a node card to apply a manual override
+through the owner API. Allow the corresponding POST routes on the owner proxy.
+Pause defaults to keeping existing lease deadlines. Choose the broker grace period
+or specify minutes to stop running leases sooner. End times use the browser's
+local time. The standalone demo simulates overrides without contacting the broker
+or stopping devices.
+
 ## Owner API
 
 Under `/api`, with `Authorization: Bearer <owner token>`; the agent token gets 403. The `farm`
@@ -279,6 +304,7 @@ CLI uses it.
 | Request                          | Body                                                       | Effect                                                         |
 | -------------------------------- | ---------------------------------------------------------- | -------------------------------------------------------------- |
 | `GET /api/status`                |                                                            | Same as `farm_status`.                                         |
+| `GET /api/metrics`               |                                                            | Host samples keyed by node name. Unreachable nodes are omitted. |
 | `GET /api/leases`                | query `holder`, `include_ended`                            | Same as `list_leases`.                                         |
 | `POST /api/leases/release`       | `{"lease_id": "..."}`                                      | Ends any lease (`stopped_by_owner`).                           |
 | `POST /api/nodes/{name}/close`   | `{"for": "2h"}` or `{"until": "<RFC 3339>"}`, `reason`, `grace`, `keep_leases` | Closes a node: no new leases; running ones end after the grace, unless `keep_leases`, and never later than the schedule ends them. Without `for`/`until` the node stays closed until opened or resumed. |

@@ -254,6 +254,10 @@ impl Nomad {
         self.get(&["node", node_id], &[]).await
     }
 
+    pub(crate) async fn stats(&self, id: &str) -> Result<Value, NomadError> {
+        self.get(&["client", "stats"], &[("node_id", id)]).await
+    }
+
     /// Marks a node eligible or ineligible for new placements. Running
     /// allocations are not touched.
     pub(crate) async fn set_eligibility(

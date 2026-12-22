@@ -401,6 +401,10 @@ impl Broker {
             .find(|template| template.id == id)
     }
 
+    pub(crate) async fn metrics(&self) -> serde_json::Value {
+        crate::app::metrics::collect(&self.inner.nomad, self.nodes()).await
+    }
+
     fn nodes(&self) -> Vec<NodeView> {
         self.inner
             .snapshot

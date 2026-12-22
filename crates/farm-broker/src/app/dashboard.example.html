@@ -1,0 +1,606 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Device farm</title>
+<style>
+:root{color-scheme:dark;--ink:#f2f5ee;--dim:#a1aaa8;--line:#303635;--lime:#c0f77e;--amber:#ffc47e;--blue:#94caff;--red:#ff998b;--panel:#181c1d;--mono:"Cascadia Mono",Consolas,monospace}
+*{box-sizing:border-box}
+body{margin:0;background:#101314;color:var(--ink);font:14px/1.45 "Segoe UI Variable", "Segoe UI",system-ui,sans-serif}
+main{width:min(1100px,94%);margin:auto;padding:24px 0}
+header,.row,.brand,.tools,.device,nav{display:flex;align-items:center;gap:10px}
+header,.row{justify-content:space-between;flex-wrap:wrap}
+.brand{font-size:23px;font-weight:650;letter-spacing:-.9px}
+svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round;flex:none}
+.brand svg{color:var(--lime);width:32px;height:32px}
+h2{font-size:19px;letter-spacing:-.5px;font-weight:600;margin:0}
+.row{margin:30px 0 12px}
+small,.dim,footer{color:var(--dim);font-size:12px;font-weight:400}
+footer{margin-top:16px;display:flex;gap:8px 18px;flex-wrap:wrap}
+button,input,select{background:var(--panel);color:inherit;border:1px solid var(--line);border-radius:7px;padding:8px 12px;font:inherit}
+button{cursor:pointer;font-size:13px}
+button:hover{background:#303735}
+:focus-visible{outline:2px solid var(--lime);outline-offset:2px}
+nav{gap:2px;flex-wrap:wrap}
+nav button{background:transparent;color:var(--dim);border-color:transparent;padding:5px 9px}
+nav [aria-pressed=true]{background:#2b3328;color:var(--lime)}
+.panel,form{border-radius:12px;background:var(--panel);border:1px solid var(--line);overflow:hidden}
+form{padding:24px;max-width:420px;margin:60px auto}
+input,select{display:block;width:100%;margin:12px 0;background:#101314}
+form button{background:var(--lime);color:#101314}
+form button:hover{background:#ddffb0}
+b{font-weight:600}
+.mono,time{font:13px var(--mono);font-variant-numeric:tabular-nums}
+.ready,.open,.ok{color:var(--lime)}
+.queued,.closing,.soon{color:var(--amber)}
+.starting{color:var(--blue)}
+.down,#error{color:var(--red)}
+.closed{color:var(--dim)}
+.signal{display:inline-flex;align-items:center;gap:7px;font-size:13px;text-transform:capitalize}
+.signal:before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor}
+
+.meter{height:13px;margin-top:6px;background:#383f40;mask:repeating-linear-gradient(90deg,black 0 calc(4% - 2px),transparent 0 4%)}
+.meter i{display:block;height:100%;background:var(--lime)}
+
+#error:empty{display:none}
+#error{margin:16px 0;white-space:pre-line}
+#summary{font-size:13px;color:var(--dim)}
+#summary b{color:var(--ink)}
+.empty{grid-column:1/-1;text-align:center;padding:26px;color:var(--dim)}
+#nodes{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,255px),1fr));gap:12px}
+article{display:flex;flex-direction:column;position:relative;min-width:0;padding:16px;overflow-wrap:anywhere}
+.capacity+.split{margin-top:auto}
+.split{display:flex;align-items:center;justify-content:space-between;gap:8px}
+article:has([aria-pressed=true]){border-color:var(--lime)}
+article:hover{border-color:var(--dim)}
+h3 button,h3 button:hover{background:none;border:0;padding:0;font:inherit;overflow-wrap:anywhere}
+h3 button:after{content:"";position:absolute;inset:0}
+h3{margin:0;font:600 17px var(--mono)}
+.server{width:34px;height:34px}
+article .signal{flex:none}
+.capacity{margin:18px 0 14px;display:grid;gap:12px}
+.capacity .meter{height:8px;margin-top:4px}
+.capacity .mono{font-size:12px}
+.offline{background:transparent;grid-column:1/-1}
+.offline .capacity,.offline .capacity~.split{display:none}
+.offline .notes:empty{display:none}
+.scheduled{color:var(--blue)}
+.scheduled:before{width:11px;height:11px;background:transparent;box-shadow:inset -4px -2px currentColor}
+.notes{border-top:1px solid var(--line);padding-top:10px;margin-top:12px}
+.notes small{display:block}
+.lease{display:grid;grid-template-columns:36px 1fr auto;align-items:center;gap:12px;padding:14px 18px;overflow-wrap:anywhere}
+.lease+.lease{border-top:1px solid var(--line)}
+.lease svg{width:30px;height:30px;color:#c3ceca}
+.lease small{display:block;margin-top:3px}
+.deadline{text-align:right;width:clamp(90px,18vw,200px)}
+.deadline time{font-size:16px}
+#distribution{padding:16px;display:grid;gap:12px}
+.lane{display:grid;grid-template-columns:minmax(65px,18%) 1fr 30px;align-items:center;gap:12px;overflow-wrap:anywhere}
+.lane b{text-align:right}
+.slots{display:flex;gap:4px}
+.slot{height:12px;flex:1;border-radius:2px}
+.slot.ready,.slot.starting,.slot.queued{background:currentColor}
+details{margin-top:24px}
+summary{cursor:pointer;font-size:17px;font-weight:600}
+#legend{display:flex;gap:12px;flex-wrap:wrap}
+.lease b{margin-right:12px}
+@media(max-width:550px){
+main{padding-top:14px}.row{margin-top:24px}
+.lease{grid-template-columns:1fr auto;padding:13px;gap:8px}
+.lease svg{display:none}
+.lease b{display:block}
+nav button{padding:5px 7px}.tools{gap:7px}
+}
+.actions{position:relative;display:flex;gap:6px;margin-top:12px}
+.actions button{flex:1;padding:6px 4px;background:#222829}
+.actions button:hover,#cancel:hover{background:#343e3b}
+dialog{background:var(--panel);color:var(--ink);border:1px solid var(--line);border-radius:14px;padding:0;width:min(410px,94%);overflow-wrap:anywhere}
+dialog::backdrop{background:#050807bf}
+#command{margin:0;border:0}
+fieldset{border:0;margin:0;padding:0;min-width:0}
+#command label{font-size:13px}
+#command input,#command select{margin:5px 0 13px;min-width:0}
+#command .tools{justify-content:flex-end}
+#cancel{color:inherit;background:transparent}
+#apply.pause{background:var(--amber)}
+button:disabled{opacity:.55;cursor:wait}
+#impact{color:#c3ceca;font-size:13px}
+#problem{color:var(--red);margin-bottom:14px}
+#notice:not(:empty){margin-top:14px;color:var(--lime)}
+</style>
+<main>
+<header>
+<div class="brand"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M3 9 16 2l13 7-13 7z" fill="currentColor"/><path d="m3 16 13 7 13-7M3 23l13 7 13-7" stroke-width="3"/></svg>Device farm</div>
+<div class="tools"><span id="feed" class="signal dim">Disconnected</span><button hidden id="exit">Disconnect</button></div>
+</header>
+<div id="error" role="alert"></div>
+<form hidden id="login">
+<h2>Connect to the farm</h2>
+<p>Enter the owner token to view nodes and leases.</p>
+<input type="password" id="token" aria-label="Owner token" autocomplete="off" required>
+<button>Connect</button>
+</form>
+<dialog id="editor" aria-labelledby="heading">
+<form id="command">
+<h2 id="heading"></h2>
+<p id="context" class="dim"></p>
+<fieldset id="fields">
+<div id="timing">
+<label>End of override
+<select id="mode">
+<option value="for">After a duration</option>
+<option value="until">At a local date and time</option>
+<option value="none">No time limit</option>
+</select></label>
+<label id="relative">Duration in minutes<input id="minutes" type="number" min="1" value="60" required></label>
+<label id="absolute">Until (local time)<input id="until" type="datetime-local" required></label>
+</div>
+<div id="pauseOptions">
+<label>Running leases
+<select id="policy">
+<option value="keep">Keep existing deadlines</option>
+<option value="default">Use the broker grace period</option>
+<option value="custom">Set a grace period</option>
+</select></label>
+<label id="custom">Grace in minutes<input id="grace" type="number" min="0" value="10" required></label>
+<label>Reason (optional)<input id="reason" placeholder="Maintenance"></label>
+</div>
+<p id="impact"></p>
+<div id="problem" role="alert"></div>
+<div class="tools"><button id="cancel" type="button">Cancel</button><button id="apply" type="submit"></button></div>
+</fieldset>
+</form>
+</dialog>
+<section hidden id="view">
+<div role="status" id="notice"></div>
+<div class="row"><h2>Nodes</h2><div id="summary"></div></div>
+<div id="nodes"></div>
+<div class="row"><h2>Lease distribution</h2><div id="legend"></div></div>
+<div class="panel" id="distribution"></div>
+<details id="list"><summary>Lease details</summary>
+<div class="row"><h2>Active leases <button id="clear" hidden></button></h2><nav aria-label="Filter leases" id="filters"></nav></div>
+<div class="panel" id="leases"></div>
+</details>
+<footer id="health"></footer>
+</section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const demo = location.protocol === 'file:';
+const start = Date.now();
+const iso = seconds => new Date(start + seconds * 1000).toISOString();
+function sample() {
+  const elapsed = (Date.now() - start) / 1000;
+  const phase = Math.floor(elapsed / 15) % 3;
+  const nodes = [
+    ['atlas', 'open', 2, 19, 32, 4900],
+    ['orion', 'open', 1 + Number(phase > 0), phase ? 4 : 8, 16, 7500],
+    ['nova', 'closing', 1, 21, 24, 680],
+    ['luna', 'closed', 0, 16, 16, 6200],
+    ['echo', 'closed', 0, 0, 0, null]
+  ].map(([name,state,devices,free,total,next]) => ({
+    name,state,devices,up:!!total,open:state==='open',control:'schedule',
+    closed_reason:state==='closed' && total ? 'closed by its schedule' : null,
+    opens_at:state==='closed' && next ? iso(next) : null,
+    memory_free_mb:free*1024,memory_total_mb:total*1024,next_change_at:next && iso(next)
+  }));
+  for (const n of nodes) {
+    const override=overrides.get(n.name);
+    if (!override || override.until<=Date.now()) continue;
+    n.control='manual';
+    n.state=override.open?'open':'closed';
+    n.open=override.open;
+    n.closed_reason=override.open?null:override.reason || 'Paused by owner';
+    n.next_change_at=override.until?new Date(override.until).toISOString():null;
+  }
+  const leases = [
+    ['Android','ui-tests','atlas','ready',1830],
+    ['Linux desktop','web-smoke','atlas','ready',2550],
+    ['macOS','build-agent','orion','ready',3210],
+    ['Android TV','tv-smoke','nova','ready',284],
+    ['Android','checkout',phase ? 'orion' : '', ['queued','starting','ready'][phase], 1200+45*Math.floor(elapsed/45)]
+  ].map(([device,holder,node,state,end]) => ({
+    device,holder,node,state,template:device,requested_at:iso(-900),ends_at:iso(end),
+    message:state==='queued' ? 'Waiting for capacity' : 'Booting'
+  }));
+  const device_types = [
+    {template:'Android',arch:'x86_64',gpu:true,memory_mb:4096},
+    {template:'Linux desktop',arch:'x86_64',memory_mb:2048},
+    {template:'macOS',arch:'arm64',memory_mb:8192},
+    {template:'Android TV',arch:'x86_64',memory_mb:3072}
+  ];
+  const metrics = {};
+  nodes.filter(n=>n.up).forEach((n,i)=>{
+    const wave = Math.sin(elapsed/12+i);
+    metrics[n.name] = {
+      cpu_percent:[43,72,16,10][i]+wave*9, cores:[8,12,6,8][i],
+      ram_total:n.memory_total_mb*2**20,ram_available:(n.memory_free_mb-700+180*wave)*2**20,
+      disk_total:500*2**30,disk_available:[227,74,351,413][i]*2**30,
+      uptime:[73140,520312,30740,97561][i]+elapsed,
+      gpus:i===0?[{percent:35+wave*12,used_mib:3240,total_mib:8192}]:[]
+    };
+  });
+  return [{nodes,device_types,updated_at:new Date().toISOString(),nomad_reachable:true}, leases, {reconcile_loop:'running'}, metrics];
+}
+const escapeText = value => String(value ?? '—').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+function stamp(date) {
+  const d = new Date(date);
+  const day = d.toDateString()===new Date().toDateString() ? '' :
+    d.toLocaleDateString('en-GB',{day:'numeric',month:'short'})+' ';
+  return day+d.toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'});
+}
+const signal = state => '<span class="signal '+escapeText(state).replace(/[^a-z]/g,'')+'">'+escapeText(state)+'</span>';
+const empty = text => '<div class="empty">'+text+'</div>';
+const gib = mb => Number((mb/1024).toFixed(1));
+function gauge(label, used, total, unit) {
+  const valid = Number.isFinite(used) && total>0;
+  const percent = valid ? Math.min(100,Math.max(0,100*used/total)) : 0;
+  const value = !valid?'—':unit==='%'?Math.round(percent)+'%':
+    (used/unit).toFixed(1)+' / '+Number((total/unit).toFixed(1))+' GiB';
+  return `<div><div class="split"><small>${label}</small><span class="mono">${value}</span></div>
+    <div class="meter"><i style="width:${percent}%;background:${percent>=90?'var(--amber)':'var(--lime)'}"></i></div></div>`;
+}
+function usage(label, available, total) {
+  return gauge(label,Number.isFinite(available)?total-available:null,total,2**30);
+}
+function uptime(seconds) {
+  if (!Number.isFinite(seconds)) return '—';
+  const days = Math.floor(seconds/86400);
+  return (days?days+'d ':'')+Math.floor(seconds/3600%24)+'h '+Math.floor(seconds/60%60)+'m';
+}
+let telemetry = {};
+function nodeCard(n) {
+  const m = n.up && Object.hasOwn(telemetry,n.name) ? telemetry[n.name] : {};
+  const state = n.up ? n.state : 'down';
+  const scheduled = n.up && n.state==='closed' && n.control==='schedule' &&
+    (!n.closed_reason || n.closed_reason==='closed by its schedule');
+  const next = n.next_change_at ? ' · Next change '+stamp(n.next_change_at) : '';
+  const opening = n.opens_at || n.next_change_at;
+  const note = scheduled ? '<small class="scheduled">Closed by schedule · '+
+    (opening?'Opens '+stamp(opening):'No opening scheduled')+'</small>' :
+    n.up || n.control==='manual' ? '<small>'+escapeText(n.closed_reason || ({schedule:'Scheduled',manual:'Manual override',nomad:'Nomad',default:'Default'})[n.control])+next+'</small>' : '';
+  return `<article class="panel ${n.up?'':'offline'}">
+    <div class="split">
+      <div class="device">
+        <svg class="server ${state}" viewBox="0 0 36 36" aria-hidden="true">
+          <path d="M3 13 9 5h18l6 8v16H3zM3 13h30M3 21h30" stroke="#85908e"/>
+          <path d="M7 17h2m3 0h2m-7 8h2m3 0h2M25 17h4m-4 8h4" stroke-width="2.5"/>
+        </svg>
+        <div><h3><button aria-pressed="${selected===n.name}" title="Filter leases by node">${escapeText(n.name)}</button></h3><small>${n.up?'Online · ':''}${n.devices} device${n.devices===1?'':'s'}</small></div>
+      </div>
+      ${scheduled?'<span class="signal scheduled">Off hours</span>':n.up?signal(n.state):'<span class="signal down">'+escapeText(n.status || 'offline')+'</span>'}
+    </div>
+    <div class="capacity">
+      ${gauge('CPU'+(m.cores?' · '+m.cores+' threads':''),m.cpu_percent,100,'%')}
+      ${usage('RAM in use',m.ram_available,m.ram_total)}
+      ${usage('Allocation disk used',m.disk_available,m.disk_total)}
+      ${(m.gpus||[]).map((gpu,i)=>gauge('GPU '+(i+1),gpu.percent,100,'%')+
+        gauge('VRAM used',gpu.used_mib,gpu.total_mib,1024)).join('')}
+    </div>
+    <div class="split"><small>Disk free</small><span class="mono">${Number.isFinite(m.disk_available)?(m.disk_available/2**30).toFixed(1)+' GiB':'—'}</span></div>
+    <div class="split"><small>Unallocated RAM</small><span class="mono">${n.up && n.memory_total_mb?gib(n.memory_free_mb)+' GiB':'—'}</span></div>
+    <div class="split"><small>Uptime</small><span class="mono">${uptime(m.uptime)}</span></div>
+    <div class="notes">${n.up && !m.cores?'<small>CPU sample unavailable</small>':''}${note}</div>
+    ${n.up ? `<div class="actions">
+      <button data-action="open">Open</button>
+      <button data-action="close">Pause</button>
+      <button data-action="resume">Resume</button>
+    </div>` : ''}
+  </article>`;
+}
+let selected = null;
+let farmNodes = [];
+function renderNodes() {
+  const focus = document.activeElement;
+  const focusedNode=focus.closest('#nodes article')?.querySelector('h3 button').textContent;
+  $('nodes').innerHTML = farmNodes.map(nodeCard).join('') || empty('No nodes registered in Nomad');
+  $('nodes').querySelectorAll('article').forEach((card,index)=>{
+    const button=card.querySelector('h3 button');
+    const name = farmNodes[index].name;
+    button.onclick = () => {
+      selected = selected===name ? null : name;
+      filter = 'all';
+      $('list').open=true;
+      renderNodes();
+      renderLeases();
+    };
+    for (const control of card.querySelectorAll('[data-action]')) {
+      const action=control.dataset.action;
+      control.setAttribute('aria-label',labels[action]+' '+name);
+      control.onclick=()=>editNode(name,action);
+    }
+    if (focusedNode===name) {
+      const target=focus.dataset.action?card.querySelector('[data-action="'+focus.dataset.action+'"]'):button;
+      (target ?? button).focus({preventScroll:true});
+    }
+  });
+}
+let templates = new Map();
+let active = [], filter = 'all';
+function tick() {
+  for (const clock of document.querySelectorAll('[data-end]')) {
+    const seconds = Math.ceil((Number(clock.dataset.end)-Date.now())/1000);
+    clock.textContent = seconds <= 0 ? 'Due' : [Math.floor(seconds/3600), Math.floor(seconds/60)%60, seconds%60]
+      .map(value => String(value).padStart(2,'0')).join(':');
+  }
+}
+$('clear').onclick = () => {
+  selected = null;
+  renderNodes();
+  renderLeases();
+};
+function renderLeases() {
+  $('clear').hidden = selected===null;
+  $('clear').textContent = selected===null ? '' : selected+' ×';
+  const visible = active.filter(l=>selected===null || l.node===selected);
+  for (const button of $('filters').children) {
+    const key = button.value;
+    button.setAttribute('aria-pressed',key===filter);
+    button.textContent = key[0].toUpperCase()+key.slice(1)+' '+visible.filter(l=>key==='all'||l.state===key).length;
+  }
+  $('leases').innerHTML = visible.filter(l=>filter==='all'||filter===l.state).map(l=>{
+    const phone = /android(?![- ]tv)/i.test(l.device);
+    const type = templates.get(l.template);
+    const details = [type?.arch, type?.gpu && 'GPU', type?.memory_mb && gib(type.memory_mb)+' GiB RAM'].filter(Boolean);
+    const end = Date.parse(l.ends_at);
+    return `<div class="lease">
+      <svg viewBox="0 0 24 24" aria-hidden="true">${phone ?
+        '<rect x="6" y="2" width="12" height="20" rx="3"/><path d="M11 18h2"/>' :
+        '<rect x="2" y="4" width="20" height="14" rx="2"/><path d="M12 18v3m-4 0h8"/>'}</svg>
+      <div>
+        <b>${escapeText(l.device)}</b>${signal(l.state)}
+        <small>${escapeText(l.holder)} &nbsp;→&nbsp; ${escapeText(l.node || 'Unassigned')}</small>
+        ${details.length?'<small>'+escapeText(details.join(' · '))+'</small>':''}
+        ${l.state==='ready'?'':'<small>'+escapeText(l.message)+'</small>'}
+      </div>
+      <div class="deadline">
+        ${l.ends_at ? `<time data-end="${end}"></time>
+        <small>${l.state==='ready'?'Time left':'Until timeout'}</small>`:'—'}
+      </div></div>`;
+  }).join('') || empty(filter==='all'?'No active leases':'No leases in this state');
+  tick();
+}
+for (const key of ['all','ready','starting','queued']) {
+  const button = document.createElement('button');
+  button.value = key;
+  button.onclick = () => { filter=key; renderLeases(); };
+  $('filters').append(button);
+}
+function distribution() {
+  const groups = new Map(farmNodes.map(n=>[n.name,[]]));
+  for (const lease of active) {
+    const key = lease.node || null;
+    if (!groups.has(key)) groups.set(key,[]);
+    groups.get(key).push(lease);
+  }
+  $('legend').innerHTML = ['ready','starting','queued'].map(state=>
+    signal(state)+' '+active.filter(l=>l.state===state).length).join('');
+  const max = Math.max(1,...Array.from(groups.values(),items=>items.length));
+  $('distribution').innerHTML = Array.from(groups,([name,items])=>{
+    const labels = items.map(l=>l.device).join(' · ');
+    const bars = items.map(l=>'<i class="slot '+escapeText(l.state).replace(/[^a-z]/g,'')+'"></i>').join('');
+    return `<div class="lane"><span class="mono">${escapeText(name || 'Unassigned')}</span>
+      <div><div class="slots">${bars}${'<i class="slot"></i>'.repeat(max-items.length)}</div>
+      <small>${escapeText(labels || 'No leases')}</small></div><b>${items.length}</b></div>`;
+  }).join('') || empty('No active leases');
+}
+function display(status, leases, health, metrics) {
+  telemetry = metrics || {};
+  const warnings = [...(status.warnings || [])];
+  if (!status.nomad_reachable) warnings.push('Nomad unreachable. Showing the last known state.');
+  if (health.reconcile_loop !== 'running') warnings.push('Broker updates stalled. Check the broker.');
+  $('error').textContent = warnings.join('\n');
+  $('feed').textContent = demo ? 'Demo · 5s' : warnings.length ? 'Check status' : 'Live · 5s';
+  $('feed').className = 'signal '+(warnings.length?'soon':'ok');
+  $('health').innerHTML = `<span>Nomad ${status.nomad_reachable?'connected':'unreachable'}</span>
+    <span>Broker loop ${escapeText(health.reconcile_loop)}</span>
+    <span>Last snapshot ${status.updated_at?new Date(status.updated_at).toLocaleString():'unavailable'}</span>`;
+  templates = new Map(status.device_types.map(type=>[type.template,type]));
+  active = leases;
+  updateNodes(status.nodes);
+  $('view').hidden = false;
+}
+function updateNodes(nodes) {
+  $('summary').innerHTML = `<b>${nodes.filter(n=>n.up).length} / ${nodes.length}</b> online &nbsp; · &nbsp; <b>${nodes.filter(n=>n.up&&n.open).length}</b> accepting leases`;
+  farmNodes = nodes;
+  if (!nodes.some(n=>n.name===selected)) selected=null;
+  renderNodes();
+  distribution();
+  renderLeases();
+}
+const editor = $('editor');
+const overrides = new Map();
+const labels = {open:'Open',close:'Pause',resume:'Resume'};
+let edit;
+function editNode(name,action) {
+  edit = {name,action};
+  $('notice').textContent='';
+  $('command').reset();
+  $('problem').textContent='';
+  $('heading').textContent=labels[action]+' '+name;
+  $('apply').textContent=labels[action]+' node';
+  $('apply').classList.toggle('pause',action==='close');
+  showOptions();
+  editor.showModal();
+}
+function showOptions() {
+  const {name,action} = edit;
+  const node = farmNodes.find(n=>n.name===name);
+  $('context').textContent = (demo?'Demo · ':'')+(node ?
+    (node.up?node.state:'offline')+' · '+node.devices+' running or starting' : 'Node no longer listed');
+  $('apply').disabled=!node?.up;
+  const pause = action==='close';
+  const timed = action!=='resume';
+  $('timing').hidden=!timed;
+  $('pauseOptions').hidden=!pause;
+  for (const [label,input,enabled] of [
+    ['relative','minutes',timed && $('mode').value==='for'],
+    ['absolute','until',timed && $('mode').value==='until'],
+    ['custom','grace',pause && $('policy').value==='custom']
+  ]) {
+    $(label).hidden=$(input).disabled=!enabled;
+  }
+  let impact;
+  if (pause) {
+    impact='Stop new placements now. '+({
+      keep:'Running leases keep their existing limits.',
+      default:'Running leases end after the broker grace period or sooner.',
+      custom:Number($('grace').value)===0?'Running leases will stop immediately.':
+        'Running leases end after the selected grace period or sooner.'
+    })[$('policy').value];
+  } else if (action==='open') {
+    impact='Allow new placements outside scheduled hours. Closing margins still apply.'+
+      ($('mode').value==='none'?' An unlimited opening requires a broker without a schedule.':'');
+  } else {
+    impact='Remove the manual override and follow normal hours. Outside scheduled hours, running leases may end after the grace period.';
+  }
+  $('impact').textContent=node?.up ? impact : 'Controls are unavailable until this node reconnects.';
+}
+$('command').oninput=showOptions;
+$('cancel').onclick=()=>editor.close();
+editor.oncancel=event=>{ if ($('fields').disabled) event.preventDefault(); };
+function payload(action) {
+  const body={};
+  if (action==='resume') return body;
+  if ($('mode').value==='for') body.for=$('minutes').value+'m';
+  if ($('mode').value==='until') {
+    const end=new Date($('until').value);
+    if (!(end>Date.now())) throw new Error('Choose a future date and time.');
+    body.until=end.toISOString();
+  }
+  if (action==='close') {
+    body.keep_leases=$('policy').value==='keep';
+    if ($('policy').value==='custom') body.grace=$('grace').value+'m';
+    if ($('reason').value.trim()) body.reason=$('reason').value.trim();
+  }
+  return body;
+}
+function simulate(name,action,body) {
+  if (action==='resume') return overrides.delete(name);
+  if (action==='open' && !body.for && !body.until) throw new Error('Choose an end time for a scheduled node.');
+  const until=body.for ? Date.now()+parseInt(body.for,10)*60000 : Date.parse(body.until);
+  overrides.set(name,{open:action==='open',reason:body.reason,until});
+}
+$('command').onsubmit=async event=>{
+  event.preventDefault();
+  if ($('fields').disabled || $('apply').disabled) return;
+  const current=session;
+  const {name,action}=edit;
+  $('problem').textContent='';
+  try {
+    const body=payload(action);
+    $('fields').disabled=true;
+    $('apply').textContent='Applying…';
+    if (demo) simulate(name,action,body);
+    else {
+      const response=await fetch('/api/nodes/'+encodeURIComponent(name)+'/'+action,{
+        method:'POST',headers:{Authorization:'Bearer '+current.token,'Content-Type':'application/json'},
+        body:JSON.stringify(body),redirect:'error',signal:AbortSignal.timeout(30000)
+      });
+      if (session!==current) return;
+      if ([401,403].includes(response.status)) {
+        disconnect();
+        $('error').textContent='Access denied. Enter the owner token.';
+        return;
+      }
+      if (!response.ok) {
+        const problem=await response.json().catch(()=>({}));
+        throw new Error(problem.error || 'Request failed ('+response.status+'). Check the node before retrying.');
+      }
+      const status=await response.json();
+      if (session!==current) return;
+      if (!Array.isArray(status.nodes)) throw new TypeError();
+      updateNodes(status.nodes);
+    }
+    editor.close();
+    $('notice').textContent=(demo?'Simulated':'Accepted')+' · '+labels[action]+' · '+name;
+    clearTimeout(current.timer);
+    refresh(current);
+  } catch (error) {
+    $('problem').textContent=error instanceof TypeError || error instanceof SyntaxError || error.name==='TimeoutError' ?
+      'Result unknown. Check the node before retrying.' : error.message;
+  } finally {
+    $('fields').disabled=false;
+    $('apply').textContent=labels[action]+' node';
+  }
+};
+let session;
+async function refresh(current) {
+  const version=++current.version;
+  try {
+    async function read(path) {
+      const response = await fetch(path, {
+        headers:path.startsWith('/api/') ? {Authorization:'Bearer '+current.token} : {},
+        cache:'no-store',redirect:'error',signal:AbortSignal.timeout(8000)
+      });
+      if ([401,403].includes(response.status)) throw new Error('auth');
+      if (!response.ok && path!=='/healthz') throw new Error('offline');
+      return response.json();
+    }
+    const data = demo ? sample() : await Promise.all([
+      read('/api/status'),read('/api/leases'),read('/healthz'),
+      read('/api/metrics').catch(error=>{
+        if (error.message==='auth') throw error;
+        return {};
+      })
+    ]);
+    if (session!==current || version!==current.version) return;
+    display(...data);
+    if (editor.open) showOptions();
+  } catch (error) {
+    if (session!==current || version!==current.version) return;
+    if (error.message==='auth') {
+      disconnect();
+      $('error').textContent = 'Access denied. Enter the owner token.';
+      return;
+    }
+    $('feed').textContent='Stale';
+    $('feed').className='signal down';
+    $('error').textContent='Update failed. Check the broker connection. Retrying in 5 seconds.';
+  }
+  if (session===current) current.timer=setTimeout(()=>refresh(current),5000);
+}
+function disconnect() {
+  editor.close();
+  $('notice').textContent='';
+  $('command').reset();
+  clearTimeout(session?.timer);
+  session=null;
+  selected=null;
+  farmNodes=[];
+  telemetry={};
+  $('distribution').replaceChildren();
+  $('legend').replaceChildren();
+  $('clear').textContent='';
+  templates.clear();
+  active=[];
+  filter='all';
+  $('nodes').replaceChildren();
+  $('leases').replaceChildren();
+  $('summary').replaceChildren();
+  $('health').replaceChildren();
+  $('error').textContent='';
+  $('view').hidden=$('exit').hidden=true;
+  $('login').hidden=false;
+  $('feed').className='signal dim';
+  $('feed').textContent='Disconnected';
+}
+function connect(token) {
+  session={token,version:0};
+  $('login').hidden=true;
+  $('exit').hidden=demo;
+  $('feed').textContent='Connecting';
+  refresh(session);
+}
+$('exit').onclick=disconnect;
+$('login').onsubmit=event=>{
+  event.preventDefault();
+  connect($('token').value.trim());
+  $('token').value='';
+};
+setInterval(tick,1000);
+if (demo) connect('');
+else if (window.isSecureContext) $('login').hidden=false;
+else $('error').textContent='Open the dashboard over HTTPS to connect.';
+</script>
+</html>

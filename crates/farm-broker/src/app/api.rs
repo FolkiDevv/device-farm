@@ -14,7 +14,7 @@ use std::sync::Arc;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
-use axum::response::{IntoResponse, Response};
+use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use jiff::Timestamp;
@@ -143,6 +143,10 @@ async fn healthz(State(broker): State<Broker>) -> Response {
 
 async fn owner_status(State(broker): State<Broker>) -> Response {
     Json(broker.status()).into_response()
+}
+
+async fn owner_metrics(State(broker): State<Broker>) -> Response {
+    Json(broker.metrics().await).into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -320,6 +324,18 @@ async fn gated(phase: Phase, request: Request) -> Response {
     }
 }
 
+/// Only the static page is public. All farm data comes from the owner API.
+async fn dashboard() -> impl IntoResponse {
+    (
+        [(
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; \
+             connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+        )],
+        Html(include_str!("dashboard.example.html")),
+    )
+}
+
 /// Builds the broker's HTTP router.
 pub(super) fn router(
     broker: Broker,
@@ -349,6 +365,7 @@ pub(super) fn router(
 
     let owner = Router::new()
         .route("/status", get(owner_status))
+        .route("/metrics", get(owner_metrics))
         .route("/leases", get(owner_leases))
         .route("/leases/release", post(owner_release))
         .route("/nodes/{name}/close", post(owner_close))
@@ -368,6 +385,7 @@ pub(super) fn router(
 
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/dashboard", get(dashboard))
         .nest("/api", owner)
         .with_state(broker)
         .merge(agent)
