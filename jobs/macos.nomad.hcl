@@ -24,8 +24,9 @@
 #   config (Nomad's default, 30s, would cut the clone's deletion short).
 #
 # One VM per node: the `vm_slot` port is static, so a node holds one lease of
-# this template at a time and further leases queue (Apple's license allows
-# two macOS VMs on a Mac besides the host; memory is the tighter limit).
+# this template or of ios.nomad.hcl at a time and further leases queue (Apple's
+# license allows two macOS VMs on a Mac besides the host; memory is the tighter
+# limit).
 #
 # The guest reaches the Internet through the node (the Virtualization
 # framework's NAT). Keep it off the node's own ports and private networks with
@@ -82,7 +83,7 @@ variable "boot_timeout" {
 
 variable "vm_slot_port" {
   type        = number
-  description = "A static port nothing listens on, outside the dynamic range: holding it makes a lease the node's only macOS VM."
+  description = "A static port nothing listens on, outside the dynamic range: holding it makes a lease the node's only macOS VM. The same as in ios.nomad.hcl."
   default     = 19999
 }
 
@@ -178,7 +179,7 @@ job "macos" {
       env {
         FARM_LUME          = "${meta.farm_lume}"
         FARM_LUME_STORAGE  = "${meta.farm_lume_storage}"
-        FARM_MACOS_BASE    = "${meta.farm_macos_base}"
+        FARM_VM_BASE       = "${meta.farm_macos_base}"
         FARM_MACOS_KEY     = "${meta.farm_macos_key}"
         FARM_GUEST_MEMORY  = "${var.guest_memory}"
         FARM_GUEST_CPUS    = "${var.guest_cpus}"
@@ -190,9 +191,10 @@ job "macos" {
         left_delimiter  = "[[["
         right_delimiter = "]]]"
         data            = <<-EOT
-          # Runs one lease's macOS VM; see the comment at the top of
-          # macos.nomad.hcl. Python 3.9 (the Command Line Tools'), standard library
-          # only.
+          # Runs one lease's macOS VM; see the comment at the top of the template.
+          # macos.nomad.hcl and ios.nomad.hcl carry the same script, differing only in
+          # the task's environment: a broker test fails when the copies drift apart.
+          # Python 3.9 (the Command Line Tools'), standard library only.
           import asyncio
           import base64
           import fcntl
@@ -207,8 +209,15 @@ job "macos" {
           env = os.environ
           lume = env["FARM_LUME"]
           storage = env["FARM_LUME_STORAGE"]
-          base = env["FARM_MACOS_BASE"]
+          base = env["FARM_VM_BASE"]
           key = env["FARM_MACOS_KEY"]
+          # A command for the guest's shell, run as `farm`; the lease is ready once it succeeds.
+          # It may run twice: a dropped connection (exit 255 of ssh) starts it again.
+          guest_prepare = env.get("FARM_GUEST_PREPARE", "")
+          # Lume makes every clone a machine of its own. "true" keeps the clone the same
+          # machine as the reference VM, for what Apple signed for that machine alone.
+          # Never two such VMs at once: the node's VM lock sees to that.
+          same_machine = env.get("FARM_VM_SAME_MACHINE", "") == "true"
           task_dir = env["NOMAD_TASK_DIR"]
           secret = env["NOMAD_ALLOC_ID"]
           # The clone's name: Nomad's allocation id, so leftovers of a lease are
@@ -261,15 +270,15 @@ job "macos" {
               return run([lume] + list(args) + ["--storage", storage], timeout=timeout)
 
 
-          def address():
-              """The VM's address once it has one; `lume get` may log before its JSON."""
+          def details(vm):
+              """What Lume knows about a VM; `lume get` may log before its JSON."""
               code, out = run(
-                  [lume, "get", name, "--format", "json", "--storage", storage],
+                  [lume, "get", vm, "--format", "json", "--storage", storage],
                   timeout=30,
                   stderr=subprocess.DEVNULL,
               )
               if code != 0:
-                  return None
+                  return {}
               info = None
               for i, char in enumerate(out):
                   if char in "[{":
@@ -278,11 +287,14 @@ job "macos" {
                           break
                       except ValueError:
                           pass
-              if not isinstance(info, (list, dict)):
-                  return None
               if isinstance(info, list):
-                  info = info[0] if info else {}
-              return info.get("ipAddress") or None
+                  info = info[0] if info else None
+              return info if isinstance(info, dict) else {}
+
+
+          def address():
+              """The VM's address once it has one."""
+              return details(name).get("ipAddress") or None
 
 
           def remove_clone(clone=name):
@@ -364,16 +376,49 @@ job "macos" {
                   await loop.run_in_executor(None, remove_clone)
 
 
+          async def prepare(guest, gave_up):
+              """Runs guest_prepare in the guest: its exit code and output, or None
+              when `gave_up` turned true first."""
+              last_error = None
+              while not gave_up():
+                  # A guest that has just booted is busy, and its SSH may take longer
+                  # than ssh_options allow; ssh keeps the first value of an option.
+                  process = await asyncio.create_subprocess_exec(
+                      "/usr/bin/ssh", "-o", "ConnectTimeout=30", *ssh_options, "-o", "ServerAliveInterval=15",
+                      "farm@" + guest, guest_prepare,
+                      stdin=asyncio.subprocess.DEVNULL,
+                      stdout=asyncio.subprocess.PIPE,
+                      stderr=asyncio.subprocess.STDOUT,
+                  )
+                  output = asyncio.ensure_future(process.communicate())
+                  while not output.done():
+                      if gave_up():
+                          process.kill()
+                          await output
+                          return None
+                      await asyncio.wait({output}, timeout=1)
+                  out = output.result()[0].decode(errors="replace").strip()
+                  # 255 is ssh's own failure: no connection, or a lost one.
+                  if process.returncode != 255:
+                      return process.returncode, out
+                  if out != last_error:
+                      log("reaching the guest to prepare it failed: %s" % out)
+                      last_error = out
+                  await asyncio.sleep(2)
+              return None
+
+
           async def serve(loop, stopping):
-              code, out = await loop.run_in_executor(
-                  None,
-                  lambda: lume_run(
-                      "set", name, "--cpu", env["FARM_GUEST_CPUS"],
-                      "--memory", "%sMB" % env["FARM_GUEST_MEMORY"],
-                  ),
-              )
+              settings = ["--cpu", env["FARM_GUEST_CPUS"], "--memory", "%sMB" % env["FARM_GUEST_MEMORY"]]
+              if same_machine:
+                  identifier = (await loop.run_in_executor(None, details, base)).get("machineIdentifier")
+                  if not identifier:
+                      log("lume gave no machine identifier for %s" % base)
+                      return 1
+                  settings += ["--machine-identifier", identifier]
+              code, out = await loop.run_in_executor(None, lambda: lume_run("set", name, *settings))
               if code != 0:
-                  log("sizing the clone failed: %s" % out)
+                  log("setting up the clone failed: %s" % out)
                   return 1
               if stopping.is_set():
                   return 0
@@ -470,6 +515,18 @@ job "macos" {
                           guest = None
                       await asyncio.sleep(2)
                   log("booted at %s; the lease secret is farm's password" % guest)
+
+                  if guest_prepare:
+                      done = await prepare(guest, lambda: stopping.is_set() or vm.poll() is not None)
+                      if stopping.is_set():
+                          stop_vm()
+                          return 0
+                      if done is None:
+                          return failed("the VM exited with code %d" % vm.returncode)
+                      code, out = done
+                      if code != 0:
+                          return failed("preparing the guest failed with exit %d: %s" % (code, out))
+                      log("prepared the guest")
 
                   pairs = []
 

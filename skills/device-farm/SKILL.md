@@ -1,6 +1,6 @@
 ---
 name: device-farm
-description: Run and check software on a leased device from the `farm` MCP server - Android emulator (phone, x86_64 or arm64), Android phone with Google Play and a current Chrome, Android TV, clean Windows 11 VM, clean macOS VM, Linux desktop (Debian, XFCE). Use whenever an APK, PWA, installer, script or GUI app must be tried on an emulator, a TV, a clean or fresh Windows or macOS, or a Linux desktop, instead of a local emulator, VM, Windows Sandbox or this machine.
+description: Run and check software on a leased device from the `farm` MCP server - Android emulator (phone, x86_64 or arm64), Android phone with Google Play and a current Chrome, Android TV, iOS Simulator (iPhone: Safari, home-screen web apps), clean Windows 11 VM, clean macOS VM, Linux desktop (Debian, XFCE). Use whenever an APK, PWA, installer, script or GUI app must be tried on an emulator, a TV, a clean or fresh Windows or macOS, or a Linux desktop, or a web page or PWA in iOS Safari, instead of a local emulator, simulator, VM, Windows Sandbox or this machine.
 ---
 
 # Device farm
@@ -20,6 +20,7 @@ A lease is shared hardware: every agent on the farm waits while you hold one.
    - `android`: [android.md](android.md)
    - `android-play`: [android-play.md](android-play.md)
    - `android-tv`: [android-tv.md](android-tv.md)
+   - `ios`: [ios.md](ios.md)
    - `linux-desktop`: [linux-desktop.md](linux-desktop.md)
    - `macos`: [macos.md](macos.md)
    - `windows`: [windows.md](windows.md)
