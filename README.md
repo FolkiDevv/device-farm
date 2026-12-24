@@ -5,8 +5,8 @@ macOS devices through an MCP server, test their changes on them and hand them ba
 as Nomad jobs on a few machines, each open to the farm on its own schedule.
 
 Status: the broker and its MCP server work against Nomad, with templates for Android (in a
-container, as a process on a Windows node with a GPU, or arm64 on a macOS node), Android TV,
-Linux desktop, Windows and macOS devices (see [Device types](#device-types)) and a fake device
+container, as a process on a Windows node with a GPU, or arm64 on a macOS node), an Android
+phone with Google Play, Android TV, Linux desktop, Windows and macOS devices (see [Device types](#device-types)) and a fake device
 for tests. Nodes
 open and close on a weekly schedule, and the owner overrides it with the `farm` CLI.
 
@@ -410,18 +410,20 @@ node's (or its `farm_address`).
 | Device          | Template                  | Image                                                  | Endpoints                       |
 | --------------- | ------------------------- | ------------------------------------------------------ | ------------------------------- |
 | `android`       | `android.nomad.hcl`       | [`budtmo/docker-android`](https://github.com/budtmo/docker-android) | `adb`, `vnc` (unless `vnc = false`) |
-| `android-tv`    | `android-tv.nomad.hcl`    | built on each node from `images/android-tv`, never published | `adb`, `vnc` (unless `vnc = false`) |
+| `android-play`  | `android-play.nomad.hcl`  | built on each node from `images/android-emulator`, never published | `adb`, `vnc` (unless `vnc = false`) |
+| `android-tv`    | `android-tv.nomad.hcl`    | built on each node from `images/android-emulator`, never published | `adb`, `vnc` (unless `vnc = false`) |
 | `linux-desktop` | `linux-desktop.nomad.hcl` | built from `images/linux-desktop`                      | `ssh`, `vnc`                    |
 | `windows`       | `windows.nomad.hcl`       | built on each node from `images/windows`, never published | `ssh`, `rdp`                 |
 | `android` (GPU) | `android-windows.nomad.hcl` | the Android SDK on a Windows node, never pulled      | `adb`                           |
 | `android` (arm64) | `android-macos.nomad.hcl` | the Android SDK on a macOS node, never pulled        | `adb`                           |
 | `macos`         | `macos.nomad.hcl`         | a reference VM built on each node from Apple's restore image, never published | `ssh` |
 
-`vnc` is always noVNC: open `http://<address>/?autoconnect=true` in a browser; the Android TV
-and Linux desktop screens ask for a user and the lease secret. The image workflow publishes the
+`vnc` is always noVNC: open `http://<address>/?autoconnect=true` in a browser; the Google
+Play, Android TV and Linux desktop screens ask for a user and the lease secret. The image workflow publishes the
 Linux desktop image with the broker, as `ghcr.io/<owner>/device-farm-linux-desktop`, tagged like
-the broker; pin the tag or digest in the template's `image` variable. The Android TV image is
-never published: each node builds its own (see [Android TV](#android-tv)).
+the broker; pin the tag or digest in the template's `image` variable. The Google Play
+and Android TV images are never published: each node builds its own (see
+[Android TV](#android-tv)).
 
 ### Android
 
@@ -496,8 +498,9 @@ took 4.1 GB. Through the relay, `adb pull` moved 38 MB in under a second.
 Android 14 TV in the same emulator, 1080p, from the newest Android TV system image Google
 publishes for x86 hosts (`system-images;android-34;android-tv;x86`; newer TV images exist only
 for arm64). The image of `budtmo/docker-android` holds only the phone system image and knows no
-TV profiles, so `images/android-tv` is an image of its own: the emulator, platform-tools and the
-TV system image, each pinned by SHA-256, with a TigerVNC X server and noVNC for the screen.
+TV profiles, so `images/android-emulator` is an image of its own: the emulator, platform-tools and the
+TV system image (or the Google Play one, see [below](#android-with-google-play)), each pinned by
+SHA-256, with a TigerVNC X server and noVNC for the screen.
 
 The image is built on each node and never published. The emulator, platform-tools and the
 system image come under the
@@ -507,7 +510,7 @@ accepting that license is the node operator's act:
 
 ```sh
 # On the node, in a checkout of this repository, after reading the license:
-ACCEPT_ANDROID_SDK_LICENSE=yes images/android-tv/build.sh   # localhost/device-farm-android-tv:local
+ACCEPT_ANDROID_SDK_LICENSE=yes images/android-emulator/build.sh tv   # localhost/device-farm-android-tv:local
 ```
 
 The build downloads about 1.5 GB and needs about 15 GB of free disk; the image takes 10.2 GB.
@@ -538,6 +541,41 @@ asks for the user `android` and the lease secret.
 
 Variables: `image`, `vnc`, `emulator_args` (such as `-memory 1536`; a larger guest needs
 `memory` raised by as much), `memory`, `cpu`, `boot_timeout`, `node_class`.
+
+### Android with Google Play
+
+`android-play` is an Android 17 phone (720x1600) from Google's `google_apis_playstore` system image:
+the Play Store, Play services, Chrome 145 and the internet. The `android` images have no Play Store
+and Chrome 113. It exists for what needs Play or a current browser, above all web apps: Chrome
+installs one as a real app, a WebAPK, only through Play, and falls back to a shortcut without it.
+
+The image comes from the same Dockerfile as Android TV's, under the same license and rules:
+
+```sh
+ACCEPT_ANDROID_SDK_LICENSE=yes images/android-emulator/build.sh play   # localhost/device-farm-android-play:local
+```
+
+The system image is a release build: no root, and an adb that trusts only the key in the
+container. A relay in the container (`adb-relay.py`) authorizes with that key, so agents use a plain
+`adb connect <address>`. Android TV's way, sharing the container's adb server, would end
+`adb reverse` in the container; here it ends on the agent's machine, which is how the phone reaches a
+web app under test at `http://localhost:<port>`. That is enough for a WebAPK: Google's service builds
+one for a localhost address too.
+
+**Google account.** Play refuses to install a WebAPK on a device without an account (logcat:
+`WebAPK service unknown_account`). The operator signs one in once, and every lease starts with it:
+
+```sh
+LISTEN=<address>:<port> images/android-emulator/sign-in.sh start   # prints the address of the screen
+# sign in there, in the Play Store; let it update Chrome and turn its automatic updates off
+images/android-emulator/sign-in.sh save                            # puts the device into the image
+```
+
+Use an account made for the farm: whoever holds a lease controls it. The image then holds the
+account's credentials, one more reason never to push it. Run it again to replace the account, and
+after each `build.sh play`.
+
+Variables: as for Android TV, with `memory = 6144`.
 
 ### Linux desktop
 
@@ -884,6 +922,8 @@ them among those who can open the devices.
 | ------------------------------ | ---------------------------- |
 | `android`: `adb`, `vnc`        | none                         |
 | `android` (GPU): `adb`         | none                         |
+| `android-play`: `adb`          | none                         |
+| `android-play`: `vnc`          | user `android`, lease secret |
 | `android-tv`: `adb`            | none                         |
 | `android-tv`: `vnc`            | user `android`, lease secret |
 | `linux-desktop`: `ssh`, `vnc`  | user `farm`, lease secret    |
@@ -902,13 +942,14 @@ environment of the desktop session or the emulator. Windows holds it only as the
 - Linux nodes: Nomad's Docker driver; the templates need no privileged containers, volumes or extra
   capabilities. Windows nodes, for `android-windows`: see [Android with a GPU](#android-with-a-gpu-windows-node).
   macOS nodes, for `android-macos` and `macos`: see [macOS nodes](#macos-nodes).
-- `android` (in a container), `android-tv` and `windows`: `/dev/kvm` on the node, which the Docker driver passes
-  to the container as a device. In a VM that means nested virtualization.
+- `android` (in a container), `android-play`, `android-tv` and `windows`: `/dev/kvm` on the node,
+  which the Docker driver passes to the container as a device. In a VM that means nested virtualization.
 - Disk for the images, which the node must keep between leases: Docker image garbage collection
   off in the Nomad client (`plugin "docker" { config { gc { image = false } } }`). With it on,
-  Nomad deletes an image a few minutes after its last lease; `android-tv` and `windows` cannot be
-  pulled back. Sizes are below and under [Windows](#windows).
-- The `android-tv` and `windows` images, built on the node (see [Android TV](#android-tv) and
+  Nomad deletes an image a few minutes after its last lease; `android-play`, `android-tv` and
+  `windows` cannot be pulled back. Sizes are below and under [Windows](#windows).
+- The `android-play`, `android-tv` and `windows` images, built on the node (see
+  [Android with Google Play](#android-with-google-play), [Android TV](#android-tv) and
   [Windows](#windows)).
 - Containers' outbound network closed by the operator. Devices run on Docker's bridge network
   and can connect to whatever the node reaches: the node itself (Nomad's API, SSH, other
@@ -921,10 +962,11 @@ environment of the desktop session or the emulator. Windows holds it only as the
 ### Measurements
 
 Measured through the broker on a Linux VM node with nested KVM and no GPU, with the images
-already on the node. An emulator's memory is mostly anonymous: the guest's RAM (2 GB in both
-profiles), which Android fills soon after boot, plus the emulator's own buffers for software
-rendering. The rest of the container's usage is page cache, which the kernel reclaims under the
-limit, but an emulator that keeps less than a few hundred MB of cache thrashes and is killed.
+already on the node. An emulator's memory is mostly anonymous: the guest's RAM (2 GB in `android`
+and `android-tv`), which Android fills soon after boot, plus the emulator's own buffers for software
+rendering (a 3 GB guest and larger buffers in `android-play`). The rest of the container's usage is
+page cache, which the kernel reclaims under the limit, but an emulator that keeps less than a few
+hundred MB of cache thrashes and is killed.
 So `memory` should be the anonymous peak under load plus about 400 MB.
 
 | Device, mode                | Suggested `memory` | Measured                                                  | Ready after start | Stop on release |
@@ -933,19 +975,22 @@ So `memory` should be the anonymous peak under load plus about 400 MB.
 | `android`, no screen        | 4096               | 3.2 GB anonymous before boot ends; 3290 MB is not enough   | -                 | 2.6 s           |
 | `android-tv`, screen        | 4096               | 3.1 GB anonymous idle, 3.5 GB under `monkey`; 3584 MB is not enough | 44-66 s | 3.9 s      |
 | `android-tv`, no screen     | 4096               | 2.9 GB anonymous idle, 3.4 GB under longer `monkey` runs; 3584 MB leaves 0.13 GB of cache | 44-66 s | 3.7 s |
+| `android-play`, screen      | 6144               | 4.9 GB anonymous idle, 5.2 GB under `monkey` with Chrome and YouTube | 62 s | 3.4 s       |
 | `linux-desktop`, idle       | 1024               | 0.13 GB anonymous, 0.3 GB with cache                      | 2 s               | 0.9 s           |
 | `linux-desktop`, Firefox    | 1024               | 0.65 GB anonymous with five tabs, inside a 1024 MB limit; about 520 tasks | -   | -               |
 
 On `android-tv` the screen costs about 0.2 GB, too little to change `memory`: the emulator
 renders the same frames without a window. Ready times grow when other emulators boot on the
-node at the same time (44 s alone, 66 s next to a booting phone). A smaller guest saves about as much as it gives up: `emulator_args = "-memory 1536"`
-on `android-tv` without a screen took about 0.5 GB off while idle, and with the screen a 2750 MiB
+node at the same time (44 s alone, 66 s next to a booting phone). An `android-play` image
+saved by `sign-in.sh` has its first boot behind it: 35 s instead of 62 s. A smaller guest saves
+about as much as it gives up: `emulator_args = "-memory 1536"` on `android-tv` without a screen took about 0.5 GB off while idle, and with the screen a 2750 MiB
 lease booted in about 3 minutes and served adb and VNC (not measured under load). Each figure is per device;
 Nomad places a device only where its whole `memory` is free. "Ready after start" counts from
 the task's start on the node; a lease that waits for room or pulls the image takes longer.
 
 Images, unpacked and as pulled (gzip): `budtmo/docker-android` 8.0 GB; `linux-desktop` 0.8 GB
-and 0.3 GB; `android-tv`, built on the node, 10.2 GB (the system image alone is 8.6 GB). The
+and 0.3 GB; `android-tv`, built on the node, 10.2 GB (the system image alone is 8.6 GB);
+`android-play`, 4.3 GB, and about 1.3 GB more once `sign-in.sh` saved a device in it. The
 `android` template sets `image_pull_timeout` to 30 minutes: Docker's default of 5 minutes is
 shorter than the first pull of an 8 GB image on a typical connection, and that lease would
 fail.

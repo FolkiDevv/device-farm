@@ -1,6 +1,6 @@
 ---
 name: device-farm
-description: Run and check software on a leased device from the `farm` MCP server - Android emulator (phone, x86_64 or arm64), Android TV, clean Windows 11 VM, clean macOS VM, Linux desktop (Debian, XFCE). Use whenever an APK, installer, script or GUI app must be tried on an emulator, a TV, a clean or fresh Windows or macOS, or a Linux desktop, instead of a local emulator, VM, Windows Sandbox or this machine.
+description: Run and check software on a leased device from the `farm` MCP server - Android emulator (phone, x86_64 or arm64), Android phone with Google Play and a current Chrome, Android TV, clean Windows 11 VM, clean macOS VM, Linux desktop (Debian, XFCE). Use whenever an APK, PWA, installer, script or GUI app must be tried on an emulator, a TV, a clean or fresh Windows or macOS, or a Linux desktop, instead of a local emulator, VM, Windows Sandbox or this machine.
 ---
 
 # Device farm
@@ -10,7 +10,7 @@ A lease is shared hardware: every agent on the farm waits while you hold one.
 ## Cycle
 
 1. `farm_status`: pick the device type.
-2. `lease_device` with `holder` set to a label no other agent uses (your thread id) and `duration_minutes` to what the test needs (at most 60). For `android` that needs the Internet, pass `gpu: false`: the GPU emulator (`gpu: true`, no `vnc`) has none in the guest, and a full farm hands it to requests that leave `gpu` out. An arm64 Android (`arch: "arm64"`, GPU, no Internet in the guest) comes only when you ask for that arch; leave `arch` out for the usual x86_64 one.
+2. `lease_device` with `holder` set to a label no other agent uses (your thread id) and `duration_minutes` to what the test needs (at most 60). For `android` that needs the Internet, pass `gpu: false`: the GPU emulator (`gpu: true`, no `vnc`) has none in the guest, and a full farm hands it to requests that leave `gpu` out. An arm64 Android (`arch: "arm64"`, GPU, no Internet in the guest) comes only when you ask for that arch; leave `arch` out for the usual x86_64 one. `android` has Chrome 113 and no Play Store: to install a web app as a WebAPK, or for a current Chrome, lease `android-play`.
 3. `get_lease` with `wait_seconds=50`, again until `ready`: a full 60 can outlast the MCP client's request timeout. Each call already waits; add no sleeps. When it stays `queued`:
    - `scheduling` or `no_capacity`: keep waiting; a full farm starts it when another lease ends.
    - `node_closed`: `next_open_at` says when. If that is past what the user can wait, release, tell the user when it opens, and offer another device type.
@@ -18,6 +18,7 @@ A lease is shared hardware: every agent on the farm waits while you hold one.
    - `get_lease` itself errors: call it again; the lease is unaffected.
 4. Connect: read the file for your type, and only that one (local device tools such as T3 Code's device panel never see farm devices):
    - `android`: [android.md](android.md)
+   - `android-play`: [android-play.md](android-play.md)
    - `android-tv`: [android-tv.md](android-tv.md)
    - `linux-desktop`: [linux-desktop.md](linux-desktop.md)
    - `macos`: [macos.md](macos.md)

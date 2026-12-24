@@ -1,10 +1,11 @@
 #!/bin/bash
-# Starts the Android TV emulator and everything around it, then waits. When
+# Starts the Android emulator and everything around it, then waits. When
 # the emulator or the screen exits, the container exits: devices are
 # disposable, and the farm ends the lease rather than restart a half-working
 # device.
 #
 # Environment:
+#   DEVICE                    the AVD to run, `tv` or `play`; set by the image.
 #   WEB_VNC                   "true" (default) for a screen served over noVNC
 #                             on port 6080; "false" runs the emulator without
 #                             a window, which saves memory.
@@ -15,11 +16,16 @@
 #   EMULATOR_ADDITIONAL_ARGS  extra emulator arguments, such as
 #                             "-memory 1536 -cores 4".
 #
-# The TV system image is a release build that requires adb authorization, and
-# the emulator authorizes only the key of the adb server running next to it.
-# So that server is what agents get: it listens on port 5037 on every
+# Both system images are release builds that require adb authorization, and the
+# emulator authorizes only the key of the adb server running next to it.
+#
+# tv: that server is what agents get. It listens on port 5037 on every
 # interface, and clients reach the device through it
 # (ADB_SERVER_SOCKET=tcp:<host>:<port>, or adb -H <host> -P <port>).
+#
+# play: agents get adb-relay on port 5556, which authorizes with that key for
+# them, and use `adb connect`. `adb reverse`, which lets the phone reach a web
+# server on the agent's machine, only works that way.
 set -euo pipefail
 
 if [ "$(id -u)" = 0 ]; then
@@ -90,9 +96,13 @@ if [ "${WEB_VNC:-true}" = true ]; then
     # noVNC on 127.0.0.1, so the blacklist, which counts failures per client
     # address, would lock the lease holder out after a few wrong passwords
     # from anyone: the secret is far too long to guess, so the blacklist is
-    # effectively off. The TV screen at 1:1 (-fixed-scale) plus the
+    # effectively off. The device's screen at 1:1 (-fixed-scale) plus the
     # emulator's toolbar.
-    Xvnc :0 -geometry 1984x1080 -depth 24 \
+    case "$DEVICE" in
+        tv) geometry=1984x1080 ;;
+        play) geometry=784x1600 ;;
+    esac
+    Xvnc :0 -geometry "$geometry" -depth 24 \
         -SecurityTypes Plain -PlainUsers android -PAMService tigervnc \
         -BlacklistThreshold 1000000 \
         -localhost -rfbport 5900 -AlwaysShared -nolisten tcp &
@@ -106,8 +116,13 @@ if [ "${WEB_VNC:-true}" = true ]; then
     window_args=(-fixed-scale)
 fi
 
+if [ "$DEVICE" = play ]; then
+    adb-relay 5556 5555 &
+    pids+=($!)
+fi
+
 # shellcheck disable=SC2086 # extra arguments are split on purpose
-emulator @tv "${window_args[@]}" -no-snapshot -no-boot-anim -no-audio \
+emulator "@$DEVICE" "${window_args[@]}" -no-snapshot -no-boot-anim -no-audio \
     -gpu swiftshader_indirect -accel on ${EMULATOR_ADDITIONAL_ARGS:-} &
 pids+=($!)
 

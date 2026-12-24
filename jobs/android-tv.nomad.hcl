@@ -2,7 +2,7 @@
 # Android 14 TV (the newest Android TV system image Google publishes for x86),
 # 1080p.
 #
-# Image: built on each node with images/android-tv/build.sh, never pulled.
+# Image: built on each node with images/android-emulator/build.sh tv, never pulled.
 # The Android SDK license does not allow publishing it (see README). With a
 # localhost/ name and a tag other than "latest", Nomad's Docker driver uses
 # the local image as it is; a node without it fails the lease at once. Keep
@@ -28,7 +28,7 @@
 
 variable "image" {
   type        = string
-  description = "Emulator image built on the node with images/android-tv/build.sh: a localhost/ name, never a \"latest\" tag."
+  description = "Emulator image built on the node with images/android-emulator/build.sh tv: a localhost/ name, never a \"latest\" tag."
   default     = "localhost/device-farm-android-tv:local"
 }
 

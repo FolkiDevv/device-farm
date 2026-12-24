@@ -14,8 +14,9 @@ a particular deployment.
 - `jobs/`: device templates (`*.nomad.hcl`, format in README.md) and `*.vars.example.hcl`
   files; `jobs/testing/` holds the fake device for tests, kept out of the image.
 - `images/`: device images the templates run. The image workflow publishes `linux-desktop`
-  next to the broker; `android-tv` holds Android SDK components that may not be redistributed,
-  so CI only builds it and nodes build their own (`images/android-tv/build.sh`).
+  next to the broker; `android-emulator` (Android TV, and a phone with Google Play) holds Android
+  SDK components that may not be redistributed, so CI only builds it and nodes build their own
+  (`images/android-emulator/build.sh`).
 - `skills/device-farm`: the skill agents load to lease and use devices (install in README.md).
 
 The broker keeps its modules under `src/app/` with `pub(super)` items: `unreachable_pub` and
