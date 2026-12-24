@@ -20,7 +20,7 @@ To install, use Chrome's menu, "Add to Home screen", "Install". A WebAPK has a p
 
 ```sh
 adb -s $A shell pm list packages org.chromium.webapk   # empty: Chrome made a shortcut instead
-adb -s $A shell dumpsys account | grep -c 'type=com.google}'   # 0: no Google account on the device
+adb -s $A shell dumpsys account | grep -c 'Account {.*type=com.google}'   # 0: no Google account on the device
 ```
 
 Play installs a WebAPK only for a signed-in account (`WebAPK service unknown_account` in logcat without one). With no account on the device, tell the user the farm's owner has to sign one in; an account of the user's is not yours to add. A signed-in account belongs to the farm: use it to install apps, change nothing in it.
