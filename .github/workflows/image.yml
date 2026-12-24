@@ -5,9 +5,9 @@ name: Image
 # ghcr.io/<owner>/<repo>-<device>. Publishing happens only for version tags
 # (`v1.2.3`) and manual runs; pull requests that touch an image only build it.
 #
-# The Android TV image is only ever built here, to check it: it bundles Android
-# SDK components whose license does not allow redistributing them, so nodes
-# build their own (images/android-tv/build.sh).
+# The Android emulator images are only ever built here, to check them: they
+# bundle Android SDK components whose license does not allow redistributing
+# them, so nodes build their own (images/android-emulator/build.sh).
 #
 # Actions in this job can write packages: they are pinned by commit.
 
@@ -46,13 +46,23 @@ jobs:
             cache: true
             publish: true
           - name: android-tv
-            context: images/android-tv
+            context: images/android-emulator
             suffix: -android-tv
             # Never published, nor cached: the layers hold Android SDK
             # components (and are about 10 GB unpacked).
             cache: false
             publish: false
-            build-args: ACCEPT_ANDROID_SDK_LICENSE=yes
+            build-args: |
+              ACCEPT_ANDROID_SDK_LICENSE=yes
+              DEVICE=tv
+          - name: android-play
+            context: images/android-emulator
+            suffix: -android-play
+            cache: false
+            publish: false
+            build-args: |
+              ACCEPT_ANDROID_SDK_LICENSE=yes
+              DEVICE=play
           - name: linux-desktop
             context: images/linux-desktop
             suffix: -linux-desktop
@@ -63,7 +73,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Make room for a large image
-        if: matrix.name == 'android-tv'
+        if: startsWith(matrix.name, 'android-')
         run: |
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
           df -h /

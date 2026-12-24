@@ -894,6 +894,25 @@ plugin "raw_exec" {{
             assert!(listed.contains("get_lease"), "{listed}");
         }
 
+        fn assert_shipped_devices_offered(status: &Value) {
+            let devices: Vec<&str> = status["device_types"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|d| d["device"].as_str().unwrap())
+                .collect();
+            for device in [
+                "fake",
+                "android",
+                "android-play",
+                "android-tv",
+                "linux-desktop",
+                "windows",
+            ] {
+                assert!(devices.contains(&device), "{device}: {status:#}");
+            }
+        }
+
         #[tokio::test]
         #[ignore = "needs a nomad binary; see the module docs"]
         #[expect(
@@ -904,15 +923,7 @@ plugin "raw_exec" {{
             let farm = Farm::start(ClusterOptions::default(), BrokerOptions::default()).await;
 
             let status = farm.call("farm_status", json!({})).await;
-            let devices: Vec<&str> = status["device_types"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|d| d["device"].as_str().unwrap())
-                .collect();
-            for device in ["fake", "android", "android-tv", "linux-desktop", "windows"] {
-                assert!(devices.contains(&device), "{device}: {status:#}");
-            }
+            assert_shipped_devices_offered(&status);
             assert_eq!(status["nodes"][0]["up"], true);
             assert_eq!(status["nodes"][0]["open"], true);
 
