@@ -906,7 +906,9 @@ plugin "raw_exec" {{
                 "android",
                 "android-play",
                 "android-tv",
+                "ios",
                 "linux-desktop",
+                "macos",
                 "windows",
             ] {
                 assert!(devices.contains(&device), "{device}: {status:#}");

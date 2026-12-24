@@ -1,13 +1,13 @@
 # device-farm
 
-A device farm for coding agents: agents lease Android, Android TV, Windows, Linux desktop and
-macOS devices through an MCP server, test their changes on them and hand them back. Devices run
+A device farm for coding agents: agents lease Android, Android TV, iOS Simulator, Windows, Linux
+desktop and macOS devices through an MCP server, test their changes on them and hand them back. Devices run
 as Nomad jobs on a few machines, each open to the farm on its own schedule.
 
 Status: the broker and its MCP server work against Nomad, with templates for Android (in a
 container, as a process on a Windows node with a GPU, or arm64 on a macOS node), an Android
-phone with Google Play, Android TV, Linux desktop, Windows and macOS devices (see [Device types](#device-types)) and a fake device
-for tests. Nodes
+phone with Google Play, Android TV, Linux desktop, Windows, macOS and iOS Simulator devices (see
+[Device types](#device-types)) and a fake device for tests. Nodes
 open and close on a weekly schedule, and the owner overrides it with the `farm` CLI.
 
 ## How it works
@@ -403,8 +403,8 @@ the farm's capacity model: measure them on a real node.
 ## Device types
 
 The templates in `jobs/` ship in the broker image. Each runs a Docker container on a Linux
-x86_64 node, except `android-windows`, a process on a Windows node, and `android-macos` and
-`macos`, processes on a macOS node with Apple silicon; the address in a lease's endpoints is the
+x86_64 node, except `android-windows`, a process on a Windows node, and `android-macos`, `macos`
+and `ios`, processes on a macOS node with Apple silicon; the address in a lease's endpoints is the
 node's (or its `farm_address`).
 
 | Device          | Template                  | Image                                                  | Endpoints                       |
@@ -417,6 +417,7 @@ node's (or its `farm_address`).
 | `android` (GPU) | `android-windows.nomad.hcl` | the Android SDK on a Windows node, never pulled      | `adb`                           |
 | `android` (arm64) | `android-macos.nomad.hcl` | the Android SDK on a macOS node, never pulled        | `adb`                           |
 | `macos`         | `macos.nomad.hcl`         | a reference VM built on each node from Apple's restore image, never published | `ssh` |
+| `ios`           | `ios.nomad.hcl`           | a second reference VM: the `macos` one with Xcode and a simulator, never published | `ssh` |
 
 `vnc` is always noVNC: open `http://<address>/?autoconnect=true` in a browser; the Google
 Play, Android TV and Linux desktop screens ask for a user and the lease secret. The image workflow publishes the
@@ -790,7 +791,7 @@ made at boot, so clients should not pin them.
 
 One VM per node: the group holds a static port, `vm_slot` (`vm_slot_port`, 19999 by default, outside
 the dynamic range; nothing listens on it), which only one allocation on a node can have, so a
-second lease queues. Apple's license allows two macOS VMs on a Mac besides the host; memory is usually
+second lease, of `macos` or [`ios`](#ios-simulator), queues. Apple's license allows two macOS VMs on a Mac besides the host; memory is usually
 the tighter limit.
 
 The guest reaches the Internet through the Virtualization framework's NAT (vmnet's shared network,
@@ -841,9 +842,77 @@ it cannot take screenshots (`screencapture` has no screen recording permission o
 a person at the screen could grant), and AppleScript to other apps waits for a consent dialog that
 nobody answers. Agents check GUI apps by their processes, logs and files.
 
+### iOS Simulator
+
+An iPhone simulator, booted, inside a macOS VM like the ones [macOS](#macos) leases: for web pages
+in Safari, web apps installed to the home screen (PWA), and apps built for the simulator. The agent
+signs in to the VM over SSH as `farm` with the lease secret and drives the simulator, named `farm`,
+with `xcrun simctl` and [agent-device](https://github.com/callstack/agent-device), which prints the
+screen's accessibility tree, taps, types and takes screenshots.
+
+The simulator runs in a VM because a simulated app is a plain process of the Mac: on the node it
+would have the node user's files and network. The VM also makes the device disposable. Everything
+under [macOS](#macos) about clones, the VM lock, disk, the network and the `vm_slot` port holds here
+too: both templates embed the same script, and `vm_slot_port` must be the same in both. After the
+password is set, the task boots the simulator over SSH, and the lease is ready once iOS is up.
+
+A page under development is reached through the lease's own SSH connection. The VM cannot connect
+to the agent's machine (its network is the Internet only), but `ssh -R 8080:127.0.0.1:8080` puts the
+agent's dev server on the VM's `localhost:8080`, which is the simulator's localhost as well.
+Browsers count `http://localhost` as a secure context, so service workers need no certificate there,
+and closing that connection takes the server away, as an offline test needs.
+
+What a simulator is not: a real device's speed, memory limits and camera. Web Push does not work: in
+a test the web app got the permission, but `pushManager.subscribe()` was still pending after a
+minute. Apple's developer forum has
+[a report](https://developer.apple.com/forums/thread/796868) that a simulator in a macOS VM gets no
+push token.
+
+Lume makes each `macos` clone a new machine, but an `ios` clone keeps the reference VM's machine
+identifier, so software tied to one machine sees the same one in every lease. The iOS runtime is
+signed for the machine that downloaded it: in a clone with an identifier of its own, macOS mounted it
+anew a minute and a half after the start, which shut the simulator down.
+
+#### Building the reference VM with Xcode
+
+`images/ios/build.sh` runs on the node as the user the Nomad client runs as, without sudo, while no
+`macos` or `ios` lease runs (`farm node pause` keeps new ones away). It needs the `macos` reference
+VM and an Xcode archive, which Apple gives only to a signed-in Apple Account (a free one will do):
+download it from <https://developer.apple.com/download/all/>. The archive stays packed; Xcode is
+installed in the VM only. The build took 18 to 25 minutes, most of it the download of the iOS runtime;
+a Mac that falls asleep cuts it short, and one on battery does when its lid closes, `caffeinate` or
+not: keep it on the charger with the lid open.
+
+```sh
+caffeinate -i images/ios/build.sh --lume <lume> --storage <VM directory> --key <private key> \
+  --xcode <Xcode.xip> [--device "iPhone 17"]
+```
+
+1. It clones the `macos` reference VM (`--from`) and grows the clone's disk to 110 GB (`--disk`; the
+   file takes only what is written).
+2. It copies the archive into the VM, expands it (`xip` refuses a broken signature), accepts the
+   Xcode license in the operator's name and downloads the iOS runtime that Xcode names.
+3. It installs Node.js (pinned by SHA-256) and agent-device (pinned version).
+4. It replaces Xcode's simulators with one, `farm`, boots it once, so that leases skip iOS's
+   first-boot work, and builds agent-device's test runner.
+5. It shuts the VM down and replaces the VM named `--name` (`ios-base`) with it. A run that failed is
+   picked up by the next one with the same archive.
+
+The Xcode must run on the reference VM's macOS (Apple's
+[table](https://developer.apple.com/support/xcode/)) and be version 26 or newer. The node names the
+VM in its metadata as `farm_ios_base`, next to the `macos` template's `farm_lume`,
+`farm_lume_storage` and `farm_macos_key`; until then, leases wait as `no_matching_node`. Rebuild for
+a newer iOS and after rebuilding the `macos` reference VM.
+
+Variables: `ios_version` and `simulator` (shown to agents; `build.sh` prints them at the end),
+`guest_memory`, `guest_cpus`, `min_free_disk`, `memory`, `cpu`, `boot_timeout`, `vm_slot_port`,
+`preference`. `guest_memory` is 8192 MiB, as macOS and the simulator share it; the VM's process then
+takes 8.2 GB, and `memory` is the guest's plus 512. With a web app open the guest had 60% of its
+memory free. A lease was ready 33 s after its start.
+
 ### macOS nodes
 
-`android-macos` and `macos` run on a Mac with Apple silicon as plain processes, so the node needs:
+`android-macos`, `macos` and `ios` run on a Mac with Apple silicon as plain processes, so the node needs:
 
 - the Nomad client in the signed-in user's session, a LaunchAgent: the Virtualization framework and
   the GPU work for a user, not for a LaunchDaemon. When the Mac sleeps, the client misses its
@@ -857,10 +926,10 @@ nobody answers. Agents check GUI apps by their processes, logs and files.
   accepts packets for any of its addresses on any interface, so a host on the LAN can route the VPN
   address to the node: filter the dynamic ports to the VPN's sources with pf.
 - The broker's Nomad token with `alloc-node-exec` (readiness is an exec into a `raw_exec` task).
-- `nomad` allowed in System Settings, Privacy & Security, Local Network: the `macos` task's SSH and
+- `nomad` allowed in System Settings, Privacy & Security, Local Network: the `macos` and `ios` tasks' SSH and
   relay reach the VM's address, which macOS counts as the local network. Lume itself never gets
   that permission (its app declares no local network use, so macOS drops its connections without
-  asking): the template and `build.sh` reach the VM with OpenSSH and Python, never `lume ssh`.
+  asking): the templates and both `build.sh` reach the VM with OpenSSH and Python, never `lume ssh`.
 - DHCP on vmnet's network: macOS's `bootpd`, which launchd starts when a request reaches UDP 67.
   A program that binds UDP 67 itself keeps launchd's socket from binding (security software may,
   with `SO_REUSEPORT`), and then no VM gets an address and `build.sh` fails at Lume's unattended
@@ -901,7 +970,7 @@ nobody answers. Agents check GUI apps by their processes, logs and files.
   block drop in quick on $vmnet_ifs inet6 proto { tcp, udp }
   ```
 
-- `max_kill_timeout` of at least 3m in the client: `macos` takes up to `kill_timeout` 3m to stop
+- `max_kill_timeout` of at least 3m in the client: `macos` and `ios` take up to `kill_timeout` 3m to stop
   its VM and delete the clone, and the client caps every task's timeout at 30s by default.
 - A client that dies leaves its executors, with the emulators and VMs below them, running. Have
   whatever starts the client end those processes (and delete leftover `lease-*` clones) before
@@ -930,6 +999,7 @@ them among those who can open the devices.
 | `windows`: `ssh`, `rdp`        | user `farm`, lease secret    |
 | `android` (arm64): `adb`       | none                         |
 | `macos`: `ssh`                 | user `farm`, lease secret    |
+| `ios`: `ssh`                   | user `farm`, lease secret    |
 
 VNC uses VeNCrypt Plain: PAM checks the whole secret, where classic VNC authentication would
 use its first 8 characters. Plain sends the secret unencrypted, as the noVNC page and adb travel
@@ -941,7 +1011,7 @@ environment of the desktop session or the emulator. Windows holds it only as the
 
 - Linux nodes: Nomad's Docker driver; the templates need no privileged containers, volumes or extra
   capabilities. Windows nodes, for `android-windows`: see [Android with a GPU](#android-with-a-gpu-windows-node).
-  macOS nodes, for `android-macos` and `macos`: see [macOS nodes](#macos-nodes).
+  macOS nodes, for `android-macos`, `macos` and `ios`: see [macOS nodes](#macos-nodes).
 - `android` (in a container), `android-play`, `android-tv` and `windows`: `/dev/kvm` on the node,
   which the Docker driver passes to the container as a device. In a VM that means nested virtualization.
 - Disk for the images, which the node must keep between leases: Docker image garbage collection

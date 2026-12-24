@@ -1,9 +1,9 @@
 # AGENTS.md
 
-A device farm for coding agents. An agent leases a device (Android, Android TV, Windows, Linux
-desktop, macOS), gets addresses to reach it (`adb`, SSH, VNC), tests its change and releases it.
-Nomad schedules device jobs across a few home machines; this repository holds the product, never
-a particular deployment.
+A device farm for coding agents. An agent leases a device (Android, Android TV, iOS Simulator,
+Windows, Linux desktop, macOS), gets addresses to reach it (`adb`, SSH, VNC), tests its change and
+releases it. Nomad schedules device jobs across a few home machines; this repository holds the
+product, never a particular deployment.
 
 ## Layout
 
@@ -17,6 +17,8 @@ a particular deployment.
   next to the broker; `android-emulator` (Android TV, and a phone with Google Play) holds Android
   SDK components that may not be redistributed, so CI only builds it and nodes build their own
   (`images/android-emulator/build.sh`).
+- `jobs/macos.nomad.hcl` and `jobs/ios.nomad.hcl` embed the same VM runner (`run.py`), since Nomad's
+  parse API reads no files: change both copies; a test in `template.rs` compares them.
 - `skills/device-farm`: the skill agents load to lease and use devices (install in README.md).
 
 The broker keeps its modules under `src/app/` with `pub(super)` items: `unreachable_pub` and

@@ -684,6 +684,30 @@ pub(super) mod tests {
         job
     }
 
+    /// The VM runner embedded in a template that ships in `jobs/`.
+    fn vm_runner(template: &str) -> String {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../jobs")
+            .join(template);
+        let hcl = std::fs::read_to_string(path).unwrap();
+        let (_, rest) = hcl.split_once("<<-EOT\n").unwrap();
+        let (script, _) = rest.split_once("\n        EOT\n").unwrap();
+        script.to_owned()
+    }
+
+    #[test]
+    fn macos_and_ios_share_one_vm_runner() {
+        // Nomad's parse API reads no files, so each template embeds the script.
+        // A fix to one copy (the check that guests cannot reach the node, say)
+        // belongs in both.
+        let macos = vm_runner("macos.nomad.hcl");
+        assert!(macos.contains("async def main():"));
+        assert!(
+            macos == vm_runner("ios.nomad.hcl"),
+            "run.py differs between jobs/macos.nomad.hcl and jobs/ios.nomad.hcl"
+        );
+    }
+
     #[test]
     fn reads_a_valid_template() {
         let template = Template::from_job(&job()).unwrap();
