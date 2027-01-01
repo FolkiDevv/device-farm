@@ -182,6 +182,11 @@ server {{
 }}
 client {{
   memory_total_mb = {memory}
+  # Dev mode gives a cloud's metadata service 1 ms: on a CI runner in AWS the
+  # first answer may come in time and a later one not, which ends the agent.
+  options = {{
+    "fingerprint.denylist" = "env_aws,env_azure,env_digitalocean,env_gce"
+  }}
 }}
 plugin "raw_exec" {{
   config {{
@@ -230,6 +235,9 @@ client {{
   servers         = ["127.0.0.1:{rpc}"]
   node_class      = "lossy"
   memory_total_mb = 2000
+  options = {{
+    "fingerprint.denylist" = "env_aws,env_azure,env_digitalocean,env_gce"
+  }}
 }}
 plugin "raw_exec" {{
   config {{
