@@ -16,7 +16,17 @@
 # - disables `lume`, whose password is public (no login at all, not an administrator, no SSH,
 #   hidden): macOS will not delete it, and Lume's record of it has no password to change;
 # - turns off sleep, the screen saver, automatic updates and Spotlight indexing, sets UTC;
-# - installs the Command Line Tools (git, clang, python3; skip with --no-clt).
+# - installs the Command Line Tools (git, clang, python3; skip with --no-clt);
+# - adds gui-check.sh, which says whether an app on farm's screen keeps the focus; the template runs
+#   it in every lease.
+#
+# One step needs you: macOS greets farm with Setup Assistant at the first sign-in, and until someone
+# finishes it, it starts again at every sign-in and takes the focus back from every app. Its
+# questions are the owner's to answer, so the build opens the VM's screen and waits for you to go
+# through them. Leave the Apple Account out: every lease gets a copy of this VM.
+#
+# Last, it boots a throwaway clone, as a lease does, and runs gui-check.sh there: a VM whose screen
+# apps cannot use never becomes the reference VM.
 #
 # Then it shuts the VM down and replaces the VM named --name with it; leases started before keep
 # their clones. The template sets each lease's password and memory and vCPUs.
@@ -57,8 +67,10 @@ case $preset in
 esac
 
 build="$name-build"
+here=$(cd "$(dirname "$0")" && pwd)
+check=
 mkdir -p "$storage"
-. "$(dirname "$0")/vm.sh"
+. "$here/vm.sh"
 askpass=$(mktemp -t farm-askpass)
 printf '#!/bin/sh\necho lume\n' >"$askpass"
 chmod 700 "$askpass"
@@ -74,15 +86,30 @@ in_vm() {
   done
   ssh_lume "$@"
 }
+trial="$name-check"
+delete_trial() {
+  [ ! -d "$storage/$trial" ] || "$lume" delete "$trial" --storage "$storage" --force >/dev/null 2>&1 || true
+}
 cleanup() {
   status=$?
   stop_vm
+  delete_trial
   rm -f "$askpass"
+  [ -z "$check" ] || rm -rf "$check"
   if [ "$status" != 0 ]; then
     echo "build failed; the half-built VM $build is left in $storage for a look (lume delete $build --storage $storage --force)" >&2
   fi
 }
 trap cleanup EXIT
+
+# Compiled here, not in the VM, which may go without the Command Line Tools (--no-clt); this Mac has
+# them for python3. First, so that a compiler problem shows before the long install.
+check=$(mktemp -d -t farm-gui-check)
+mkdir -p "$check/FarmGuiCheck.app/Contents/MacOS"
+cp "$here/gui-check.sh" "$check/"
+cp "$here/gui-check.plist" "$check/FarmGuiCheck.app/Contents/Info.plist"
+/usr/bin/clang -arch arm64 -mmacosx-version-min=15.0 -fobjc-arc -Wall -Wextra -Werror \
+  -framework AppKit -o "$check/FarmGuiCheck.app/Contents/MacOS/FarmGuiCheck" "$here/gui-check.m"
 
 if [ ! -f "$key" ]; then
   log "making the node's key $key"
@@ -141,7 +168,7 @@ else
 fi
 
 log "first boot as lume: adding farm"
-start_vm
+start_vm "$build"
 farm_password=$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 32)
 # Autologin reads the password from /etc/kcpassword, XORed with Apple's fixed key (sysadminctl
 # -autologin fails over SSH, error 22).
@@ -191,8 +218,9 @@ fi
 wait_off
 
 log "second boot as farm: disabling lume, settings"
-start_vm
+start_vm "$build" screen
 wait_farm
+# First: its password is public, and the wait below can be long.
 ssh_farm "set -e
 sudo pwpolicy -u lume disableuser >/dev/null
 if dscl . -read /Groups/com.apple.access_ssh >/dev/null 2>&1; then
@@ -200,7 +228,21 @@ if dscl . -read /Groups/com.apple.access_ssh >/dev/null 2>&1; then
   sudo dseditgroup -o edit -d lume -t user com.apple.access_ssh 2>/dev/null || true
 fi
 sudo dseditgroup -o edit -d lume -t user admin 2>/dev/null || true
-sudo dscl . -create /Users/lume IsHidden 1
+sudo dscl . -create /Users/lume IsHidden 1"
+# Before the settings: they turn automatic updates off, which Setup Assistant asks about.
+log "your turn: finish Setup Assistant in the VM's window on this Mac's screen, within an hour"
+log "(no Apple Account; automatic updates go off afterwards, whatever you choose)"
+ssh_farm 'i=0
+while [ $i -lt 720 ]; do
+  # It starts before the Dock does, so a Dock without it means that it is over.
+  if [ "$(stat -f %Su /dev/console)" = farm ] && pgrep -u farm -x Dock >/dev/null &&
+    ! pgrep -u farm -f "/Setup Assistant\.app/Contents/MacOS/" >/dev/null; then exit 0; fi
+  sleep 5
+  i=$((i + 1))
+done
+echo "Setup Assistant was not finished within an hour; run the build again to go on from here" >&2
+exit 1'
+ssh_farm "set -e
 sudo pmset -a sleep 0 displaysleep 0 disksleep 0
 sudo defaults write /Library/Preferences/com.apple.screensaver loginWindowIdleTime 0
 defaults -currentHost write com.apple.screensaver idleTime 0
@@ -223,6 +265,13 @@ sudo rm -f /tmp/.com.apple.dt.CommandLineTools.installondemand.in-progress
 git --version'
 fi
 
+log "adding the GUI check"
+COPYFILE_DISABLE=1 tar -C "$check" -cf - FarmGuiCheck.app gui-check.sh | ssh_farm 'set -e
+sudo test ! -L /usr/local/libexec/farm
+sudo install -d -o root -g wheel -m 755 /usr/local/libexec/farm
+sudo tar -C /usr/local/libexec/farm --no-same-owner -xf -
+sudo chown -R root:wheel /usr/local/libexec/farm/FarmGuiCheck.app /usr/local/libexec/farm/gui-check.sh
+sudo chmod -R u=rwX,go=rX /usr/local/libexec/farm/FarmGuiCheck.app /usr/local/libexec/farm/gui-check.sh'
 log "checking: SSH as farm, sudo, farm signed in, lume disabled"
 ssh_farm 'set -e; sw_vers -productVersion; sudo -n true
 [ "$(stat -f %Su /dev/console)" = farm ]
@@ -231,6 +280,18 @@ dsmemberutil checkmembership -U lume -G admin | grep -q "not a member"
 echo ok'
 ssh_farm 'sudo shutdown -h now' || true
 wait_off
+
+# On a clone: Lume makes it another machine, as it does a lease, and macOS keeps some settings per
+# machine. The VM that becomes the reference one stays as it was shut down.
+log "checking on a clone: an app on farm's screen keeps the focus"
+delete_trial
+"$lume" clone "$build" "$trial" --source-storage "$storage" --dest-storage "$storage"
+start_vm "$trial"
+wait_farm
+ssh_farm '/bin/sh /usr/local/libexec/farm/gui-check.sh'
+stop_vm
+delete_trial
+vm=$build
 
 put_in_place "$name"
 log "done: $name in $storage"

@@ -4,6 +4,7 @@
 
 running=
 address=
+vm=$build
 
 log() { printf '==> %s\n' "$*"; }
 
@@ -15,9 +16,9 @@ ssh_farm() {
     "farm@$address" "$@"
 }
 
-# One field of what Lume knows about the VM being built: vm_detail <key>.
+# One field of what Lume knows about the VM last started: vm_detail <key>.
 vm_detail() {
-  "$lume" get "$build" --storage "$storage" --format json 2>/dev/null |
+  "$lume" get "$vm" --storage "$storage" --format json 2>/dev/null |
     /usr/bin/python3 -I -c '
 import json, sys
 text = sys.stdin.read()
@@ -35,8 +36,12 @@ print(info.get(sys.argv[1]) or "")
 ' "$1"
 }
 
+# start_vm [VM] [screen]: the VM being built by default, and without a screen unless asked for one
+# (native viewer only, with VNC disabled).
 start_vm() {
-  "$lume" run "$build" --storage "$storage" --display none --vnc disabled \
+  vm=${1:-$build}
+  if [ "${2:-}" = screen ]; then set -- --display native --vnc disabled; else set -- --display none --vnc disabled; fi
+  "$lume" run "$vm" --storage "$storage" "$@" \
     --no-audio-device --no-clipboard-device >"$storage/$build.log" 2>&1 &
   running=$!
   address=
@@ -60,7 +65,7 @@ wait_farm() {
 
 stop_vm() {
   [ -n "$running" ] || return 0
-  "$lume" stop "$build" --storage "$storage" >/dev/null 2>&1 || true
+  "$lume" stop "$vm" --storage "$storage" >/dev/null 2>&1 || true
   wait "$running" 2>/dev/null || true
   running=
 }
