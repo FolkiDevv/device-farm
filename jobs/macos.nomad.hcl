@@ -33,8 +33,10 @@
 # the node's firewall (see README).
 #
 # Readiness: run.py writes local/ready once SSH answers with the lease secret
-# set and the relay listens. exec into a raw_exec task needs the broker's Nomad
-# token to have `alloc-node-exec`.
+# set, an app on the VM's screen keeps the focus (images/macos/gui-check.sh, in
+# the reference VM) and the relay listens. A VM that fails the check fails the
+# lease, and so does one built before the check existed. exec into a raw_exec
+# task needs the broker's Nomad token to have `alloc-node-exec`.
 #
 # Everything that depends on the installation is a variable: set real values
 # in `<FARM_TEMPLATE_VARS_DIR>/macos.vars.hcl` (see macos.vars.example.hcl).
@@ -77,7 +79,7 @@ variable "cpu" {
 
 variable "boot_timeout" {
   type        = string
-  description = "Longest time from placement to a booted VM with SSH."
+  description = "Longest time from placement to a booted VM with SSH and a screen apps can use."
   default     = "5m"
 }
 
@@ -184,6 +186,8 @@ job "macos" {
         FARM_GUEST_MEMORY  = "${var.guest_memory}"
         FARM_GUEST_CPUS    = "${var.guest_cpus}"
         FARM_MIN_FREE_DISK = "${var.min_free_disk}"
+        # The reference VM carries it: images/macos/gui-check.sh.
+        FARM_GUEST_PREPARE = "/bin/sh /usr/local/libexec/farm/gui-check.sh"
       }
 
       template {

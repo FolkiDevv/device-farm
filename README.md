@@ -781,7 +781,9 @@ without it), sets the lease secret
 as `farm`'s password (and autologin's, so a reboot inside the lease signs `farm` in again) and
 relays the `ssh` port, on the node's `network_interface`, to the VM. Before that, the guest tries a
 port the task listens on at the node, through vmnet's gateway and the node's agent-facing address: when it gets through, the node's packet filter is missing,
-and the task stops the VM and fails the lease. When the lease ends, the task stops the VM and
+and the task stops the VM and fails the lease. Before the lease is ready, `gui-check.sh` in the VM
+opens an ordinary app on the screen and waits until it has kept the focus for 3 seconds; when it
+cannot, or Setup Assistant is open, the lease fails with the reason in the task's log. When the lease ends, the task stops the VM and
 deletes the clone; a task that dies first leaves it, and the next lease deletes every `lease-*`
 clone before it clones. A lease starts only after the node's previous `macos` task has exited (a
 lock file in the VM storage): Nomad places the next one as soon as the last one is told to stop. A clone grows with what the lease writes, and Lume cannot cap it, so the
@@ -819,20 +821,31 @@ images/macos/build.sh --lume <lume> --storage <VM directory> --key <private key>
 2. As `lume`, over OpenSSH, the script adds `farm` (administrator, passwordless sudo, autologin)
    with the node's key (`--key`; made when missing), then reboots.
 3. As `farm`, it disables `lume` (its password is public; macOS will not delete it, and Lume's
-   record of it has no password to change): no login, not an administrator, no SSH, hidden. It
-   turns off sleep, the screen saver, automatic updates and Spotlight indexing, sets UTC and
-   installs the Command Line Tools (`git`, `clang`, `python3`; `--no-clt` skips them).
-4. It shuts the VM down and replaces the VM named `--name` (`macos-base`) with it. Running leases
-   keep their clones.
+   record of it has no password to change): no login, not an administrator, no SSH, hidden.
+4. It opens the VM's screen in a window on the node and waits, up to an hour, for you to finish
+   Setup Assistant, which greets `farm` at the first sign-in. This is the one step by hand, once per
+   reference VM: until it is finished, Setup Assistant starts at every sign-in, in every lease too,
+   and takes the focus back from every app. Apple supports skipping it only with a configuration
+   profile, which macOS takes from a device management (MDM) server or from a person at the screen,
+   and its questions are the owner's to answer. Leave the Apple Account out: every lease gets a copy
+   of this VM. Then the script turns off sleep, the screen saver, automatic updates and Spotlight
+   indexing, sets UTC and installs the Command Line Tools (`git`, `clang`, `python3`; `--no-clt`
+   skips them).
+5. It adds `gui-check.sh` and its app (compiled on the node), shuts the VM down, boots a throwaway
+   clone as a lease would and runs the check there. When an app cannot keep the focus, the build
+   fails and the earlier reference VM stays.
+6. It replaces the VM named `--name` (`macos-base`) with the new one. Running leases keep their
+   clones.
 
 The node names the VM, its storage and the key in its metadata (`farm_lume`, `farm_lume_storage`,
 `farm_macos_base`, `farm_macos_key`); until all four are set, leases wait as `no_matching_node`. Rebuild for a newer macOS, after changing `images/macos/`, or when the VM's
-software is too old.
+software is too old. A reference VM built before `gui-check.sh` existed fails every lease of the
+present template: rebuild it first, then roll out the template.
 
 Variables: `macos_version` (shown to agents), `guest_memory`, `guest_cpus`, `min_free_disk`,
 `memory`, `cpu`, `boot_timeout`, `vm_slot_port`, `preference`.
 
-Measured on a node: a lease is `ready` 12-16 s after the request (the clone boots cold, SSH answers,
+Measured on a node before the GUI check, which adds at least 3 s: a lease is `ready` 12-16 s after the request (the clone boots cold, SSH answers,
 the password is set). The Virtualization framework's process holds the whole guest memory from boot
 (a 6.0 GiB footprint with `guest_memory` 6144), hence `memory` 6656. The reference VM takes 27 GB;
 a clone shares its blocks until the lease writes; release deletes the clone in a few seconds.
