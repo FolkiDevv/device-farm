@@ -186,6 +186,9 @@ job "macos" {
         FARM_GUEST_MEMORY  = "${var.guest_memory}"
         FARM_GUEST_CPUS    = "${var.guest_cpus}"
         FARM_MIN_FREE_DISK = "${var.min_free_disk}"
+        # macOS keeps per machine that farm's Setup Assistant is finished: on another one it opens
+        # again and takes the focus from every app.
+        FARM_VM_SAME_MACHINE = "true"
         # The reference VM carries it: images/macos/gui-check.sh.
         FARM_GUEST_PREPARE = "/bin/sh /usr/local/libexec/farm/gui-check.sh"
       }
