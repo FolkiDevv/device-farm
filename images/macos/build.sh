@@ -302,11 +302,11 @@ echo ok'
 ssh_farm 'sudo shutdown -h now' || true
 wait_off
 
-# On a clone: Lume makes it another machine, as it does a lease, and macOS keeps some settings per
-# machine. The VM that becomes the reference one stays as it was shut down.
+# On a clone, made as a lease's: the VM that becomes the reference one stays as it was shut down.
 log "checking on a clone: an app on farm's screen keeps the focus"
 delete_trial
 "$lume" clone "$build" "$trial" --source-storage "$storage" --dest-storage "$storage"
+same_machine "$build" "$trial"
 start_vm "$trial"
 wait_farm
 ssh_farm '/bin/sh /usr/local/libexec/farm/gui-check.sh'

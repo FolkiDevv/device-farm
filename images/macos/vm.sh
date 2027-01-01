@@ -79,19 +79,25 @@ wait_off() {
   stop_vm
 }
 
+# same_machine <VM> <its clone>: Lume gives a clone another machine identifier; this gives it back.
+# macOS keeps some settings per machine, one of them that Setup Assistant is finished, and an iOS
+# runtime is signed for the machine it was downloaded on. Never run the two at the same time.
+same_machine() {
+  machine=$(vm=$1 && vm_detail machineIdentifier)
+  [ -n "$machine" ] || { echo "lume gave no machine identifier for $1" >&2; exit 1; }
+  "$lume" set "$2" --storage "$storage" --machine-identifier "$machine"
+}
+
 # Replaces the VM named $1 with the built one. The new VM is cloned under a temporary name, then
 # renamed (a VM is its directory, named after it): a failed clone leaves the old one, and the build
-# VM for a rerun, in place. The new VM stays the machine that was built (Lume gives a clone another
-# machine identifier): an iOS runtime is signed for the machine it was downloaded on.
+# VM for a rerun, in place. The new VM stays the machine that was built.
 put_in_place() {
-  machine=$(vm_detail machineIdentifier)
-  [ -n "$machine" ] || { echo "lume gave no machine identifier for $build" >&2; exit 1; }
   if "$lume" get "$1" --storage "$storage" >/dev/null 2>&1; then
     log "replacing the earlier $1"
   fi
   "$lume" delete "$1-new" --storage "$storage" --force >/dev/null 2>&1 || true
   "$lume" clone "$build" "$1-new" --source-storage "$storage" --dest-storage "$storage"
-  "$lume" set "$1-new" --storage "$storage" --machine-identifier "$machine"
+  same_machine "$build" "$1-new"
   # The build scripts' marks for a rerun.
   rm -f "$storage/$1-new/.installed" "$storage/$1-new/.set-up" "$storage/$1-new/.xcode"
   rm -rf "$storage/$1-old"

@@ -775,7 +775,9 @@ secret the `ssh` hint gives; the shell is zsh. `farm` is also signed in on the V
 (autologin), so GUI apps have a session to run in.
 
 Each lease clones the reference VM: Lume copies its directory, which APFS turns into a clone that
-takes no space until the lease writes, and boots the clone cold. Once SSH answers, the task signs
+takes no space until the lease writes, gives the clone the reference VM's machine identifier and boots
+it cold. macOS keeps per machine that `farm`'s Setup Assistant is finished, so on a machine of its own
+each clone would open it again; software tied to one machine sees the same one in every lease. Once SSH answers, the task signs
 in with a key only the node holds, waits for `farm`'s sign-in on the screen (the lease is not ready
 without it), sets the lease secret
 as `farm`'s password (and autologin's, so a reboot inside the lease signs `farm` in again) and
@@ -881,8 +883,7 @@ minute. Apple's developer forum has
 [a report](https://developer.apple.com/forums/thread/796868) that a simulator in a macOS VM gets no
 push token.
 
-Lume makes each `macos` clone a new machine, but an `ios` clone keeps the reference VM's machine
-identifier, so software tied to one machine sees the same one in every lease. The iOS runtime is
+As with `macos`, a clone keeps the reference VM's machine identifier. The iOS runtime is
 signed for the machine that downloaded it: in a clone with an identifier of its own, macOS mounted it
 anew a minute and a half after the start, which shut the simulator down.
 

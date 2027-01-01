@@ -83,6 +83,7 @@ else
   fi
   log "cloning $from, growing the disk to ${disk}GB"
   "$lume" clone "$from" "$build" --source-storage "$storage" --dest-storage "$storage"
+  same_machine "$from" "$build"
   # No backup: the original is the reference VM this one was cloned from.
   "$lume" set "$build" --storage "$storage" --cpu 4 --memory 8GB
   "$lume" set "$build" --storage "$storage" --disk-size "${disk}GB" --no-backup
