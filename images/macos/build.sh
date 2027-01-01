@@ -154,15 +154,23 @@ else
   # Lume patches the disk offline, then boots the VM and checks SSH itself, which fails for the
   # reason above; the patch is what counts, and the first boot below checks SSH with OpenSSH.
   setup_log="$storage/$build.setup.log"
-  if ! "$lume" setup "$build" --unattended "$preset" --storage "$storage" >"$setup_log" 2>&1; then
+  tries=1
+  until "$lume" setup "$build" --unattended "$preset" --storage "$storage" >"$setup_log" 2>&1; do
+    # Right after the install, its files may still be locked.
+    if [ "$tries" -lt 6 ] && grep -q "Failed to lock auxiliary storage" "$setup_log"; then
+      log "the VM's files are still locked; trying again in 10 seconds"
+      tries=$((tries + 1))
+      sleep 10
+      continue
+    fi
     if grep -q "Offline macOS unattended setup completed" "$setup_log" &&
       grep -q "Health check 'ssh' failed" "$setup_log"; then
       log "Lume could not reach the VM's SSH itself; checking it with OpenSSH"
-    else
-      cat "$setup_log" >&2
-      exit 1
+      break
     fi
-  fi
+    cat "$setup_log" >&2
+    exit 1
+  done
   rm -f "$setup_log"
   touch "$storage/$build/.set-up"
 fi
@@ -198,6 +206,19 @@ echo '$kcpassword' | base64 -D >/etc/kcpassword
 chown root:wheel /etc/kcpassword
 chmod 600 /etc/kcpassword
 defaults write /Library/Preferences/com.apple.loginwindow autoLoginUser farm
+# SSH is for the members of com.apple.access_ssh, administrators among them. macOS saves the
+# memberships it has looked up at shutdown and loads them at the next boot: one looked up before
+# farm was an administrator would keep farm out.
+dsmemberutil flushcache
+if dscl . -read /Groups/com.apple.access_ssh >/dev/null 2>&1; then
+  i=0
+  until dsmemberutil checkmembership -U farm -G com.apple.access_ssh | grep -q 'is a member'; do
+    i=\$((i + 1))
+    [ \$i -lt 12 ] || { echo "macOS does not let farm use SSH" >&2; exit 1; }
+    sleep 5
+    dsmemberutil flushcache
+  done
+fi
 EOF
 )
 # A run that failed later finds farm in place and lume disabled: it runs the script as farm.
