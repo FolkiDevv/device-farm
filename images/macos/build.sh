@@ -17,13 +17,20 @@
 #   hidden): macOS will not delete it, and Lume's record of it has no password to change;
 # - turns off sleep, the screen saver, automatic updates and Spotlight indexing, sets UTC;
 # - installs the Command Line Tools (git, clang, python3; skip with --no-clt);
-# - adds gui-check.sh, which says whether an app on farm's screen keeps the focus; the template runs
-#   it in every lease.
+# - installs Cua Driver (https://github.com/trycua/cua), with which agents see the screen and use apps
+#   over SSH: pinned, its signature checked, telemetry off, started at farm's sign-in;
+# - adds gui-check.sh, which says whether an app on farm's screen keeps the focus and the driver sees
+#   and uses it; the template runs it in every lease.
 #
-# One step needs you: macOS greets farm with Setup Assistant at the first sign-in, and until someone
-# finishes it, it starts again at every sign-in and takes the focus back from every app. Its
-# questions are the owner's to answer, so the build opens the VM's screen and waits for you to go
-# through them. Leave the Apple Account out: every lease gets a copy of this VM.
+# Two steps need you, one after the other, in the VM's screen that the build opens; it waits up to an
+# hour for each, and passes at once what an earlier run has done:
+#
+# - macOS greets farm with Setup Assistant at the first sign-in, and until someone finishes it, it
+#   starts again at every sign-in and takes the focus back from every app. Its questions are the
+#   owner's to answer. Leave the Apple Account out: every lease gets a copy of this VM.
+# - Cua Driver needs Accessibility, Screen Recording and the consent to capture the screen directly,
+#   which macOS takes only from a person at the screen. That consent lapses after about 30 days
+#   without a capture: refresh.sh keeps it alive.
 #
 # Last, it boots a throwaway clone, as a lease does, and runs gui-check.sh there: a VM whose screen
 # apps cannot use never becomes the reference VM.
@@ -31,6 +38,9 @@
 # Then it shuts the VM down and replaces the VM named --name with it; leases started before keep
 # their clones. The template sets each lease's password and memory and vCPUs.
 set -eu
+driver_version=0.92.2
+driver_sha256=db22ecf7a8be8673a0f424551b4dd25c359d5db4bfb9338bad8f52c29db25308
+driver_team=YCK386LBJ7
 # macOS tools only: GNU ones earlier in PATH differ (mktemp templates, base64 line wrapping).
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH
@@ -106,7 +116,7 @@ trap cleanup EXIT
 # them for python3. First, so that a compiler problem shows before the long install.
 check=$(mktemp -d -t farm-gui-check)
 mkdir -p "$check/FarmGuiCheck.app/Contents/MacOS"
-cp "$here/gui-check.sh" "$check/"
+cp "$here/gui-check.sh" "$here/cua-driver.plist" "$check/"
 cp "$here/gui-check.plist" "$check/FarmGuiCheck.app/Contents/Info.plist"
 /usr/bin/clang -arch arm64 -mmacosx-version-min=15.0 -fobjc-arc -Wall -Wextra -Werror \
   -framework AppKit -o "$check/FarmGuiCheck.app/Contents/MacOS/FarmGuiCheck" "$here/gui-check.m"
@@ -177,7 +187,8 @@ fi
 
 log "first boot as lume: adding farm"
 start_vm "$build"
-farm_password=$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 32)
+# Short and easy to read: the owner types it into System Settings below. Every lease replaces it.
+farm_password=$(LC_ALL=C tr -dc 'a-hjkmnp-z2-9' </dev/urandom | head -c 12)
 # Autologin reads the password from /etc/kcpassword, XORed with Apple's fixed key (sysadminctl
 # -autologin fails over SSH, error 22).
 kcpassword=$(printf '%s' "$farm_password" | /usr/bin/python3 -I -c '
@@ -250,8 +261,29 @@ if dscl . -read /Groups/com.apple.access_ssh >/dev/null 2>&1; then
 fi
 sudo dseditgroup -o edit -d lume -t user admin 2>/dev/null || true
 sudo dscl . -create /Users/lume IsHidden 1"
+log "installing Cua Driver $driver_version"
+tar -C "$check" -cf - cua-driver.plist | ssh_farm "set -e
+dir=\$(mktemp -d)
+trap 'rm -rf \"\${dir:?}\"' EXIT
+tar -C \"\$dir\" -xf -
+app=/Applications/CuaDriver.app
+if [ \"\$(/usr/local/bin/cua-driver --version 2>/dev/null)\" != 'cua-driver $driver_version' ]; then
+  curl -fsSLo \"\$dir/driver.tar.gz\" https://github.com/trycua/cua/releases/download/cua-driver-rs-v$driver_version/cua-driver-rs-$driver_version-darwin-arm64.tar.gz
+  echo \"$driver_sha256  \$dir/driver.tar.gz\" | shasum -a 256 -c - >/dev/null
+  tar -C \"\$dir\" --strip-components 1 -xzf \"\$dir/driver.tar.gz\"
+  launchctl bootout gui/\$(id -u)/com.trycua.cua-driver 2>/dev/null || true
+  sudo rm -rf /Applications/CuaDriver.app
+  sudo ditto \"\$dir/CuaDriver.app\" \$app
+fi
+codesign --verify --deep --strict -R='anchor apple generic and identifier \"com.trycua.driver\" and certificate leaf[subject.OU] = \"$driver_team\"' \$app
+spctl -a -t exec \$app
+sudo mkdir -p /usr/local/bin
+sudo ln -sf \$app/Contents/MacOS/cua-driver /usr/local/bin/cua-driver
+/usr/local/bin/cua-driver telemetry disable >/dev/null
+mkdir -p ~/Library/LaunchAgents
+install -m 600 \"\$dir/cua-driver.plist\" ~/Library/LaunchAgents/com.trycua.cua-driver.plist"
 # Before the settings: they turn automatic updates off, which Setup Assistant asks about.
-log "your turn: finish Setup Assistant in the VM's window on this Mac's screen, within an hour"
+log "your turn, 1 of 2: finish Setup Assistant in the VM's window on this Mac's screen, within an hour"
 log "(no Apple Account; automatic updates go off afterwards, whatever you choose)"
 ssh_farm 'i=0
 while [ $i -lt 720 ]; do
@@ -263,6 +295,40 @@ while [ $i -lt 720 ]; do
 done
 echo "Setup Assistant was not finished within an hour; run the build again to go on from here" >&2
 exit 1'
+# The driver starts at sign-in, so it runs already when an earlier run installed it.
+ssh_farm 'launchctl print gui/$(id -u)/com.trycua.cua-driver >/dev/null 2>&1 ||
+  launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.trycua.cua-driver.plist
+i=0
+until /usr/local/bin/cua-driver status 2>/dev/null | grep -q "tool calls: open"; do
+  i=$((i + 1))
+  # Without the permissions it may not open before they are given: the next step says so.
+  [ $i -lt 60 ] || break
+  sleep 1
+done'
+if [ "$(ssh_farm '/usr/local/bin/cua-driver permissions status --json' |
+  grep -cE '"(accessibility|screen_recording)": true|"verified_at": "')" != 3 ]; then
+  cat <<EOF
+==> your turn, 2 of 2: let Cua Driver see and use the VM's screen, in the same window, within an hour
+    1. System Settings > Privacy & Security > Accessibility: turn on Cua Driver.
+    2. System Settings > Privacy & Security > Screen & System Audio Recording: turn on Cua Driver.
+       When it is missing from a list, add /Applications/CuaDriver.app with +; when macOS wants to
+       quit and reopen it, let it.
+    3. Then macOS says that CuaDriver "is requesting to bypass the system private window picker":
+       click Allow.
+    4. Close the notification "App Background Activity", or every lease shows it.
+    When macOS asks for the password of Farm: $farm_password
+    (it is for this step only: every lease gets a password of its own)
+EOF
+fi
+# It waits three minutes for the switches, then takes a screenshot, which asks for the last consent.
+ssh_farm 'end=$(($(date +%s) + 3600))
+until /usr/local/bin/cua-driver permissions grant; do
+  if [ "$(date +%s)" -ge $end ]; then
+    echo "Cua Driver was not given its permissions within an hour; run the build again to go on from here" >&2
+    exit 1
+  fi
+  sleep 5
+done'
 ssh_farm "set -e
 sudo pmset -a sleep 0 displaysleep 0 disksleep 0
 sudo defaults write /Library/Preferences/com.apple.screensaver loginWindowIdleTime 0
@@ -303,13 +369,13 @@ ssh_farm 'sudo shutdown -h now' || true
 wait_off
 
 # On a clone, made as a lease's: the VM that becomes the reference one stays as it was shut down.
-log "checking on a clone: an app on farm's screen keeps the focus"
+log "checking on a clone: an app on farm's screen keeps the focus, Cua Driver sees and uses it"
 delete_trial
 "$lume" clone "$build" "$trial" --source-storage "$storage" --dest-storage "$storage"
 same_machine "$build" "$trial"
 start_vm "$trial"
 wait_farm
-ssh_farm '/bin/sh /usr/local/libexec/farm/gui-check.sh'
+check_gui
 stop_vm
 delete_trial
 vm=$build

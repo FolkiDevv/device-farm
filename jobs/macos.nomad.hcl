@@ -33,9 +33,11 @@
 # the node's firewall (see README).
 #
 # Readiness: run.py writes local/ready once SSH answers with the lease secret
-# set, an app on the VM's screen keeps the focus (images/macos/gui-check.sh, in
-# the reference VM) and the relay listens. A VM that fails the check fails the
-# lease, and so does one built before the check existed. exec into a raw_exec
+# set, an app on the VM's screen keeps the focus and Cua Driver sees and uses
+# it (images/macos/gui-check.sh, in the reference VM) and the relay listens. A
+# VM that fails the check fails the lease, and so does one built before the
+# check existed. images/macos/refresh.sh, on a schedule, keeps the driver's
+# consent to screen capture from lapsing. exec into a raw_exec
 # task needs the broker's Nomad token to have `alloc-node-exec`.
 #
 # Everything that depends on the installation is a variable: set real values
@@ -104,9 +106,9 @@ job "macos" {
     farm_arch          = "arm64"
     farm_gpu           = "false"
     farm_preference    = "${var.preference}"
-    farm_description   = "macOS ${var.macos_version} VM (arm64): SSH as farm (admin, passwordless sudo), password in the hint"
+    farm_description   = "macOS ${var.macos_version} VM (arm64): SSH as farm (admin, passwordless sudo), password in the hint; screenshots, clicks and typing with cua-driver over SSH"
     farm_endpoints     = "ssh"
-    farm_hint_ssh      = "ssh farm@{host} -p {port} (password {alloc_id}; the shell is zsh)"
+    farm_hint_ssh      = "ssh farm@{host} -p {port} (password {alloc_id}; the shell is zsh); to see and use the screen: /usr/local/bin/cua-driver --help"
     farm_ready         = "exec"
     farm_ready_task    = "vm"
     farm_ready_command = jsonencode(["/bin/sh", "-c", "cat \"$NOMAD_TASK_DIR/ready\""])
@@ -533,7 +535,7 @@ job "macos" {
                       code, out = done
                       if code != 0:
                           return failed("preparing the guest failed with exit %d: %s" % (code, out))
-                      log("prepared the guest")
+                      log("prepared the guest: %s" % out)
 
                   pairs = []
 
