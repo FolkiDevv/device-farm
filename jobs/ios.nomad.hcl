@@ -519,7 +519,7 @@ job "ios" {
                       code, out = done
                       if code != 0:
                           return failed("preparing the guest failed with exit %d: %s" % (code, out))
-                      log("prepared the guest")
+                      log("prepared the guest: %s" % out)
 
                   pairs = []
 

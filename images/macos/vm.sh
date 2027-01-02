@@ -1,8 +1,9 @@
-# Functions images/macos/build.sh and images/ios/build.sh share: they run the VM being built and put
-# it in place as a reference VM. Sourced, never run. The caller sets lume, storage, key (the node's
-# private key) and build (the name of the VM being built).
+# Functions images/macos/build.sh, images/macos/refresh.sh and images/ios/build.sh share: they run the
+# VM being built and put it in place as a reference VM. Sourced, never run. The caller sets lume,
+# storage, key (the node's private key) and build (the name of the VM being built).
 
 running=
+forced_off=
 address=
 vm=$build
 
@@ -76,7 +77,18 @@ wait_off() {
     kill -0 "$running" 2>/dev/null || break
     sleep 2
   done
+  ! kill -0 "$running" 2>/dev/null || forced_off=yes
   stop_vm
+}
+
+# The readiness check, as in a lease, but strict: a dialog left open, such as the consent to screen
+# capture once it has lapsed, fails it, for every lease would show it.
+check_gui() {
+  checked=$(ssh_farm '/bin/sh /usr/local/libexec/farm/gui-check.sh') || exit 1
+  printf '%s\n' "$checked"
+  case $checked in
+    *warning:*) echo "a system dialog is open on the VM's screen (see above)" >&2; exit 1 ;;
+  esac
 }
 
 # same_machine <VM> <its clone>: Lume gives a clone another machine identifier; this gives it back.
@@ -89,8 +101,8 @@ same_machine() {
 }
 
 # Replaces the VM named $1 with the built one. The new VM is cloned under a temporary name, then
-# renamed (a VM is its directory, named after it): a failed clone leaves the old one, and the build
-# VM for a rerun, in place. The new VM stays the machine that was built.
+# swapped with the old one in one step (a VM is its directory, named after it): a failed clone leaves
+# the old one, and the build VM for a rerun, in place. The new VM stays the machine that was built.
 put_in_place() {
   if "$lume" get "$1" --storage "$storage" >/dev/null 2>&1; then
     log "replacing the earlier $1"
@@ -100,12 +112,19 @@ put_in_place() {
   same_machine "$build" "$1-new"
   # The build scripts' marks for a rerun.
   rm -f "$storage/$1-new/.installed" "$storage/$1-new/.set-up" "$storage/$1-new/.xcode"
-  rm -rf "$storage/$1-old"
   if [ -d "$storage/$1" ]; then
-    mv "$storage/$1" "$storage/$1-old"
+    /usr/bin/python3 -I -c '
+import ctypes, os, sys
+RENAME_SWAP = 2
+libc = ctypes.CDLL(None, use_errno=True)
+if libc.renamex_np(os.fsencode(sys.argv[1]), os.fsencode(sys.argv[2]), RENAME_SWAP):
+    sys.exit("cannot swap the VMs: " + os.strerror(ctypes.get_errno()))
+' "$storage/$1-new" "$storage/$1"
+    # Now the old one.
+    rm -rf "${storage:?}/${1:?}-new"
+  else
+    mv "$storage/$1-new" "$storage/$1"
   fi
-  mv "$storage/$1-new" "$storage/$1"
-  rm -rf "$storage/$1-old"
   rm -f "$storage/.$1-new.resize.guard"
   "$lume" delete "$build" --storage "$storage" --force
   rm -f "$storage/$build.log"

@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.trycua.cua-driver</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Applications/CuaDriver.app/Contents/MacOS/cua-driver</string>
+    <string>serve</string>
+    <string>--no-automation-prompts</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>CUA_DRIVER_KEY_GAP_MS</key>
+    <string>7</string>
+    <key>DO_NOT_TRACK</key>
+    <string>1</string>
+  </dict>
+  <key>LimitLoadToSessionType</key>
+  <string>Aqua</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+</dict>
+</plist>
