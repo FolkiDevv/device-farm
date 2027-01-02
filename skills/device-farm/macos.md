@@ -21,8 +21,9 @@ FARM_SECRET='<lease secret>' <skill dir>/scripts/farm-ssh.sh scp -P <port> app.z
 ```sh
 FARM_SECRET='<lease secret>' <skill dir>/scripts/farm-ssh.sh ssh -p <port> farm@<host> zsh -s <<'EOF'
 cua=/usr/local/bin/cua-driver
-touch ~/note.txt; open -a TextEdit ~/note.txt; sleep 10     # an app's first start in a lease is slow
-$cua call --text list_windows '{"app":"TextEdit","on_screen_only":true}'     # pid and window_id
+touch ~/note.txt; open -a TextEdit ~/note.txt
+# Prints pid and window_id; an app's first window in a lease takes 10 s or more.
+for i in {1..30}; do $cua call --text list_windows '{"app":"TextEdit","on_screen_only":true}' | grep window_id && break; sleep 1; done
 $cua call get_desktop_state '{}' --session me --screenshot-out-file /tmp/screen.png >/dev/null
 EOF
 FARM_SECRET='<lease secret>' <skill dir>/scripts/farm-ssh.sh scp -P <port> farm@<host>:/tmp/screen.png .   # then look at it
